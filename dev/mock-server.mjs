@@ -106,12 +106,15 @@ const server = http.createServer(async (req, res) => {
         const messages = Array.isArray(json.messages) ? json.messages : [];
         const content = llmReply(messages);
         const tag = (messages.find((m) => m.role === 'system')?.content.match(/\[EC:\w+\]/) || ['chat'])[0];
-        console.log(`[mock] LLM ${tag} stream=${!!json.stream} max_tokens=${json.max_tokens}`);
+        const rulesAt = messages.findIndex((m) => String(m.content).includes('English practice rules'));
+        const rules = rulesAt < 0 ? 'none' : `${rulesAt + 1}/${messages.length} role=${messages[rulesAt].role}`;
+        console.log(`[mock] LLM ${tag} stream=${!!json.stream} max_tokens=${json.max_tokens} rules=${rules}`);
         if (json.stream) {
             res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
-            for (const piece of content.match(/[\s\S]{1,12}/g)) {
+            // Slow enough to see voice lines start while the reply is still being written.
+            for (const piece of content.match(/[\s\S]{1,8}/g)) {
                 res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: piece } }] })}\n\n`);
-                await new Promise((r) => setTimeout(r, 30));
+                await new Promise((r) => setTimeout(r, 150));
             }
             res.write('data: [DONE]\n\n');
             return res.end();

@@ -93,12 +93,23 @@ export async function fishError(res) {
     return msg;
 }
 
-export async function synthesize(text, speed) {
+const inflight = new Map(); // cache key -> Promise<Blob>, so a clip is never requested twice at once
+
+export function synthesize(text, speed) {
     const s = settings();
-    if (!s.apiKey) throw new Error('还没填 Fish Audio 的 API Key（小手机 → 设置）');
-    if (!s.voiceId) throw new Error('还没填角色声音 ID（小手机 → 设置）');
+    if (!s.apiKey) return Promise.reject(new Error('还没填 Fish Audio 的 API Key（小手机 → 设置）'));
+    if (!s.voiceId) return Promise.reject(new Error('还没填角色声音 ID（小手机 → 设置）'));
     const sp = Number(speed ?? s.speed) || 1;
     const key = hash([s.ttsModel, s.voiceId, sp, text].join('|'));
+    if (!inflight.has(key)) {
+        const job = fetchClip(key, text, sp).finally(() => inflight.delete(key));
+        inflight.set(key, job);
+    }
+    return inflight.get(key);
+}
+
+async function fetchClip(key, text, sp) {
+    const s = settings();
     const cached = await cacheGet(key);
     if (cached) return cached;
 
@@ -249,10 +260,11 @@ async function playBlob(blob, rate, owner) {
     }
 }
 
-/** Fetches a clip into the cache ahead of time; errors are ignored. */
+/** Fetches clips into the cache ahead of time, one after another; errors are ignored. */
+let prefetchChain = Promise.resolve();
 export function prefetch(text) {
     if (!text || !settings().apiKey || !settings().voiceId) return;
-    synthesize(text).catch(() => { });
+    prefetchChain = prefetchChain.then(() => synthesize(text)).catch(() => { });
 }
 
 /** Synthesizes (or loads from cache) and plays text. `owner` identifies the UI that started it. */

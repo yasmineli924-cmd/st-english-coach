@@ -30,6 +30,7 @@ const translating = new Set();
 const checkOpen = new Set();
 const durations = new Map(); // hash(text) -> seconds
 const voiceCache = new Map(); // mesId:hash(mes) -> voice texts
+const liveSeen = new Set(); // mesId:hash(text) of lines already announced during this generation
 let queue = [];
 let current = null;
 
@@ -195,7 +196,7 @@ function userHtml(mesId, msg) {
 }
 
 /** Builds the phone messages for one SillyTavern message. `live` marks new voice lines as unplayed. */
-function renderGroup(mesId, { live = false, known = null } = {}) {
+function renderGroup(mesId, { live = false, known = null, streaming = false, source = null } = {}) {
     const msg = ctx().chat[mesId];
     if (!msg || msg.is_system) return null;
     const g = document.createElement('div');
@@ -207,11 +208,13 @@ function renderGroup(mesId, { live = false, known = null } = {}) {
     }
     const ava = avatarHtml(mesId, msg);
     const fresh = [];
-    const html = splitMessage(messageText(mesId)).map((p, idx) => {
+    const html = splitMessage(source ?? messageText(mesId), { streaming }).map((p, idx) => {
         const key = `${mesId}:${idx}:${hash(p.text)}`;
         const seg = { ...p, key, mesId, idx };
         segs.set(key, seg);
-        if (live && p.t === 'voice' && !(known && known.has(key))) {
+        const textKey = `${mesId}:${hash(p.text)}`;
+        if (live && p.t === 'voice' && !(known && known.has(key)) && !liveSeen.has(textKey)) {
+            liveSeen.add(textKey);
             unplayed.add(key);
             fresh.push(key);
         }
@@ -384,7 +387,10 @@ function playNext() {
 }
 
 function queueVoices(keys) {
-    queue.push(...keys.filter((k) => segs.has(k)));
+    const add = keys.filter((k) => segs.has(k) && k !== current && !queue.includes(k));
+    queue.push(...add);
+    // Start making every new clip now, so the next one is ready when the current one ends.
+    add.forEach((k) => tts.prefetch(segs.get(k).text));
     if (!current) playNext();
 }
 
@@ -498,6 +504,7 @@ function placeLevelCards() {
 function onCharRendered(mesId, type) {
     if (!settings().enabled || !list) return;
     mesId = Number(mesId);
+    closeStream();
     removeTyping();
     const old = groupEl(mesId);
     const known = new Set(old ? [...old.querySelectorAll('[data-seg]')].map((x) => x.dataset.seg) : []);
@@ -513,6 +520,58 @@ function onCharRendered(mesId, type) {
     if (!wasReady && levelState()?.ready) document.dispatchEvent(new CustomEvent('ec:level-ready'));
     updateHeader();
     updateBadges();
+    scrollBottom();
+}
+
+// ---------- Live voices while the reply is still being written ----------
+
+let genType = null;
+let streamTimer = null;
+let streamClosed = true; // set once the finished message is rendered, so a late tick cannot undo it
+
+function closeStream() {
+    clearTimeout(streamTimer);
+    streamTimer = null;
+    streamClosed = true;
+}
+
+let streamText = '';
+let continueFrom = '';
+
+function onStreamToken(text) {
+    if (!settings().enabled || !list || !busy || streamClosed || genType === 'impersonate') return;
+    // The raw text from the model. The page shows a "fixed" copy where unfinished quotes are
+    // already closed, which would turn half a sentence into a voice line.
+    streamText = continueFrom + String(text ?? '');
+    if (streamTimer) return;
+    streamTimer = setTimeout(() => {
+        streamTimer = null;
+        streamTick();
+    }, 200);
+}
+
+function streamTick() {
+    if (!busy || streamClosed) return;
+    const c = ctx();
+    const mesId = c.chat.length - 1;
+    const msg = c.chat[mesId];
+    if (!msg || msg.is_user || msg.is_system) return;
+    const old = groupEl(mesId);
+    const known = new Set(old ? [...old.querySelectorAll('[data-seg]')].map((x) => x.dataset.seg) : []);
+    // Drop an unfinished reasoning block too, so nothing inside it is read out.
+    const source = cleanRaw(streamText).replace(/<(think|thinking|reasoning)\b[^>]*>[\s\S]*$/i, '');
+    const g = renderGroup(mesId, { live: true, known, streaming: true, source });
+    if (!g || !g.children.length) return;
+    const same = old && [...g.children].map((x) => x.dataset.seg).join('|') === [...old.children].map((x) => x.dataset.seg).join('|');
+    if (same) return;
+    placeGroup(mesId, g);
+    for (const node of g.children) {
+        if (!known.has(node.dataset.seg)) node.animate?.([{ opacity: 0, transform: 'translateY(8px)' }, { opacity: 1, transform: 'none' }], { duration: 220, easing: 'ease-out' });
+    }
+    if (g.fresh.length) {
+        if (isOpen() && settings().autoPlay) queueVoices(g.fresh);
+        updateBadges();
+    }
     scrollBottom();
 }
 
@@ -551,12 +610,20 @@ function initEvents() {
     on('GENERATION_STARTED', (type, _opts, dryRun) => {
         if (dryRun || type === 'quiet') return;
         busy = true;
+        genType = type;
+        streamClosed = false;
+        streamText = '';
+        const last = ctx().chat.at(-1);
+        continueFrom = type === 'continue' && last && !last.is_user ? String(last.mes || '') : '';
+        liveSeen.clear();
         setGenerating(true);
         if (type !== 'impersonate') showTyping();
         updateHeader();
     });
+    on('STREAM_TOKEN_RECEIVED', onStreamToken);
     const ended = () => {
         busy = false;
+        closeStream();
         setGenerating(false);
         removeTyping();
         updateHeader();

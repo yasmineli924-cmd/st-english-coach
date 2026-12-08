@@ -96,9 +96,11 @@ function isSpeechTag(text) {
  * Splits one character reply into phone messages, in order:
  * every English line in quotes becomes a voice message; the text around it becomes narration.
  * Quotes that are mostly Chinese stay inside the narration.
+ * `streaming`: the text is still being written, so only finished parts are returned
+ * (closed quotes and the narration before them, or complete lines when there are no quotes).
  */
-export function splitMessage(source) {
-    const text = String(source || '').replace(/\r/g, '');
+export function splitMessage(source, { streaming = false } = {}) {
+    let text = String(source || '').replace(/\r/g, '');
     const out = [];
     const pushNarr = (s) => {
         let clean = s.replace(/\*+/g, '').replace(/[ \t]+/g, ' ').replace(/ *\n */g, '\n').replace(/\n{2,}/g, '\n').trim();
@@ -131,8 +133,15 @@ export function splitMessage(source) {
         found = true;
     }
     if (found) {
-        pushNarr(text.slice(last));
+        if (!streaming) pushNarr(text.slice(last));
     } else {
+        if (streaming) {
+            // A quote may still be open, or the last line unfinished: wait for more text.
+            if (/["“「『]/.test(text)) return [];
+            const cut = text.lastIndexOf('\n');
+            if (cut < 0) return [];
+            text = text.slice(0, cut);
+        }
         // No English dialogue in quotes: *actions* and Chinese lines are narration, English lines are speech.
         for (const part of text.split(/(\*[^*\n]+\*)/)) {
             if (!part.trim()) continue;

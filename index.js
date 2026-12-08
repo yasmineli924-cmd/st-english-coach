@@ -9,6 +9,7 @@ import { initQuiz } from './src/quizview.js';
 import { initSettingsUi } from './src/settings-ui.js';
 import { retryPending } from './src/vocab.js';
 import { hasProfile } from './src/llm.js';
+import { initRules } from './src/rules.js';
 
 /** Words saved while no model was connected get their meanings once one is (once per session). */
 function defineWhenConnected() {
@@ -63,5 +64,6 @@ jQuery(async () => {
     mountMenu();
     registerCommands();
     defineWhenConnected();
+    initRules();
     console.log('[English Coach] loaded');
 });

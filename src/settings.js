@@ -18,7 +18,9 @@ const DEFAULTS = {
     asrEngine: 'fish', // 'fish' | 'browser'
     asrModel: 'transcribe-2-pro',
     autoSend: false,
-    // Analysis model (a SillyTavern connection profile)
+    // Rules added to every character reply: no speaking for the user, no translations
+    forceRules: true,
+    // Analysis model: '' = the chat model, or a SillyTavern connection profile id
     profileId: '',
     analyzeMessages: true,
     reportEvery: 20,
