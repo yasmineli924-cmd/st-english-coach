@@ -6,7 +6,7 @@
 
 ## 安装
 
-**TauriTavern（iPhone）**：Extensions（三个方块的图标）→ Install extension → 填本仓库的 Git 地址 → 安装。TauriTavern 只支持公开仓库。以后更新在扩展管理里点更新。
+**TauriTavern（iPhone）**：Extensions（三个方块的图标）→ Install extension → 填 `https://github.com/yasmineli924-cmd/st-english-coach` → 安装。TauriTavern 只支持公开仓库。以后更新在扩展管理里点更新。
 
 **SillyTavern（电脑）**：同样用 Install extension 填仓库地址；或者把整个文件夹放到 `SillyTavern/data/default-user/extensions/st-english-coach/`，然后刷新页面。
 
