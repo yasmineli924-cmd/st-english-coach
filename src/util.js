@@ -280,7 +280,19 @@ export function persistChat() {
     }, 1500);
 }
 
+const idleWaiters = [];
+
 export function setGenerating(on) {
     generating = on;
     if (!on && dirty) persistChat();
+    if (!on) idleWaiters.splice(0).forEach((fn) => fn());
+}
+
+/** Resolves once SillyTavern is not generating a chat reply (gives up waiting after `maxMs`). */
+export function whenIdle(maxMs = 120000) {
+    if (!generating) return Promise.resolve();
+    return new Promise((resolve) => {
+        idleWaiters.push(resolve);
+        setTimeout(resolve, maxMs);
+    });
 }

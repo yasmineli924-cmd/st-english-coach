@@ -104,7 +104,7 @@ export async function generateReport({ auto = false } = {}) {
         return;
     }
     if (!hasProfile()) {
-        if (!auto) notify('先在设置里选一个分析用的模型', 'warning');
+        if (!auto) notify('酒馆还没连上模型', 'warning');
         return;
     }
     reportRunning = true;

@@ -7,6 +7,21 @@ import { initChat } from './src/chatview.js';
 import { initApps } from './src/apps.js';
 import { initQuiz } from './src/quizview.js';
 import { initSettingsUi } from './src/settings-ui.js';
+import { retryPending } from './src/vocab.js';
+import { hasProfile } from './src/llm.js';
+
+/** Words saved while no model was connected get their meanings once one is (once per session). */
+function defineWhenConnected() {
+    const { eventSource, eventTypes } = SillyTavern.getContext();
+    let done = false;
+    const tryNow = () => {
+        if (done || !hasProfile()) return;
+        done = true;
+        retryPending();
+    };
+    if (eventTypes.ONLINE_STATUS_CHANGED) eventSource.on(eventTypes.ONLINE_STATUS_CHANGED, tryNow);
+    tryNow();
+}
 
 function mountMenu() {
     const menu = document.getElementById('extensionsMenu');
@@ -47,5 +62,6 @@ jQuery(async () => {
     initMistakes();
     mountMenu();
     registerCommands();
+    defineWhenConnected();
     console.log('[English Coach] loaded');
 });

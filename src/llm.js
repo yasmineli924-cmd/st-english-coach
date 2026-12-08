@@ -1,37 +1,57 @@
 import { settings } from './settings.js';
+import { whenIdle } from './util.js';
 
 export class NoProfileError extends Error {
     constructor() {
-        super('先在设置里选一个分析用的模型（在酒馆的「连接配置」里建好）');
+        super('酒馆还没连上模型。先在酒馆的 API 连接里连上，查词、纠错、翻译才能用。');
         this.name = 'NoProfileError';
     }
 }
 
-export function hasProfile() {
-    const s = settings();
-    if (!s.profileId) return false;
-    const profiles = SillyTavern.getContext().extensionSettings?.connectionManager?.profiles || [];
-    return profiles.some((p) => p.id === s.profileId);
+/** The connection profile picked in the settings, if it still exists; otherwise the chat model is used. */
+function chosenProfile() {
+    const id = settings().profileId;
+    if (!id) return null;
+    const ctx = SillyTavern.getContext();
+    if (!ctx.ConnectionManagerRequestService) return null;
+    const profiles = ctx.extensionSettings?.connectionManager?.profiles || [];
+    return profiles.find((p) => p.id === id) || null;
 }
 
-/** Sends one request to the user's analysis connection profile and returns the reply text. */
+/** True when there is a model to analyse with: the chosen profile, or else the model SillyTavern chats with. */
+export function hasProfile() {
+    if (chosenProfile()) return true;
+    const ctx = SillyTavern.getContext();
+    return typeof ctx.generateRaw === 'function' && ctx.onlineStatus !== 'no_connection';
+}
+
+const stripThinking = (text) => String(text ?? '').replace(/<(think|thinking|reasoning)>[\s\S]*?<\/\1>/gi, '').trim();
+
+/** Sends one standalone request (no chat history) and returns the reply text. */
 export async function ask(system, user, maxTokens = 800) {
     if (!hasProfile()) throw new NoProfileError();
     const ctx = SillyTavern.getContext();
-    const service = ctx.ConnectionManagerRequestService;
-    if (!service) throw new Error('这个版本的酒馆没有「连接配置」功能');
-    const result = await service.sendRequest(
-        settings().profileId,
-        [
-            { role: 'system', content: system },
-            { role: 'user', content: user },
-        ],
-        maxTokens,
-        { stream: false, extractData: true, includePreset: false, includeInstruct: true },
-    );
-    const text = typeof result === 'string' ? result : (result?.content ?? '');
-    if (!String(text).trim()) throw new Error('分析模型返回了空内容');
-    return String(text);
+    const profile = chosenProfile();
+    let text = '';
+    if (profile) {
+        const result = await ctx.ConnectionManagerRequestService.sendRequest(
+            profile.id,
+            [
+                { role: 'system', content: system },
+                { role: 'user', content: user },
+            ],
+            maxTokens,
+            { stream: false, extractData: true, includePreset: false, includeInstruct: true },
+        );
+        text = typeof result === 'string' ? result : (result?.content ?? '');
+    } else {
+        // Same model as the chat. Wait until the character's reply is done so the two never overlap.
+        await whenIdle();
+        text = await ctx.generateRaw({ systemPrompt: system, prompt: user, responseLength: maxTokens, trimNames: false });
+    }
+    text = stripThinking(text);
+    if (!text) throw new Error('模型返回了空内容');
+    return text;
 }
 
 /** Pulls the first JSON object out of a model reply (tolerates ```json fences and extra prose). */
@@ -39,7 +59,7 @@ export function parseJson(text) {
     const cleaned = String(text).replace(/```(?:json)?/gi, '').trim();
     const start = cleaned.indexOf('{');
     const end = cleaned.lastIndexOf('}');
-    if (start === -1 || end <= start) throw new Error('分析模型没有按格式返回');
+    if (start === -1 || end <= start) throw new Error('模型没有按格式返回，再试一次');
     return JSON.parse(cleaned.slice(start, end + 1));
 }
 

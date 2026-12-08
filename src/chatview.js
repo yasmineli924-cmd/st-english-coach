@@ -88,7 +88,7 @@ async function toggleZh(key) {
     if (cachedZh(seg)) { refreshSeg(key); return; }
     if (!hasProfile()) {
         showZh.delete(key);
-        toast('要翻成中文，先在设置里选一个分析用的模型');
+        toast('要翻成中文，先在酒馆里连上模型');
         return;
     }
     translating.add(key);

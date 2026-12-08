@@ -40,7 +40,7 @@ const GROUPS = [
     {
         title: '学习',
         fields: [
-            { k: 'profileId', type: 'profile', label: '分析用的模型', note: '查词、纠错、翻译、出题、总结都用它。先在酒馆的「连接配置」里建一个，再在这里选。' },
+            { k: 'profileId', type: 'profile', label: '分析用的模型', note: '默认直接用酒馆聊天用的模型，不用另外设置。查词、纠错、翻译、出题、总结都走它，每次单独发一条请求（不带聊天记录），等角色回完话再发。想换一个模型专门做分析，可以在酒馆的「连接配置」里建好，再在这里选。' },
             { k: 'analyzeMessages', type: 'check', label: '检查我发的句子' },
             { k: 'levelEvery', type: 'number', label: '每聊几句闯一关', min: 5, max: 100 },
             { k: 'reportEvery', type: 'number', label: '攒几个错误总结一次', min: 0, max: 200, note: '填 0 就只在你点的时候总结。' },
@@ -118,10 +118,10 @@ function fillProfiles(sel) {
     const service = ctx.ConnectionManagerRequestService;
     const profiles = ctx.extensionSettings?.connectionManager?.profiles || [];
     const current = settings().profileId;
-    const usable = profiles.filter((p) => {
-        try { return service ? service.isProfileSupported(p) : true; } catch { return false; }
-    });
-    sel.innerHTML = '<option value="">（还没选）</option>'
+    const usable = service ? profiles.filter((p) => {
+        try { return service.isProfileSupported(p); } catch { return false; }
+    }) : [];
+    sel.innerHTML = '<option value="">和聊天用的一样</option>'
         + usable.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join('');
     sel.value = usable.some((p) => p.id === current) ? current : '';
 }

@@ -25,7 +25,7 @@ let filter = 'all';
 function wordStatus(w) {
     if (w.status === 'ok') return `<div class="ec-wz">${escapeHtml(w.info?.zh || '')}</div>`;
     if (w.status === 'error') return '<div class="ec-wz ec-muted">解释失败，点开可以重试</div>';
-    return `<div class="ec-wz ec-muted">${hasProfile() ? '正在按语境解释…' : '选好分析模型后会自动解释'}</div>`;
+    return `<div class="ec-wz ec-muted">${hasProfile() ? '正在按语境解释…' : '酒馆连上模型后会自动解释'}</div>`;
 }
 
 function renderWords() {
@@ -76,7 +76,7 @@ function openWordSheet(id) {
         else if (k === 'ex') say(w.sentence);
         else if (k.startsWith('ex')) say(ex[Number(k.slice(2))]?.s);
         else if (k === 'again') {
-            if (!hasProfile()) { toast('先在设置里选一个分析用的模型'); return; }
+            if (!hasProfile()) { toast('酒馆还没连上模型'); return; }
             defineWord(w);
             toast('正在重新解释');
             closeSheet();
@@ -151,7 +151,7 @@ function renderFavs() {
 
 async function favTranslate(f) {
     if (f.zh) return;
-    if (!hasProfile()) { favZh.delete(f.id); toast('要翻成中文，先在设置里选一个分析用的模型'); return; }
+    if (!hasProfile()) { favZh.delete(f.id); toast('要翻成中文，先在酒馆里连上模型'); return; }
     favBusy.add(f.id);
     renderFavs();
     try {
@@ -238,7 +238,7 @@ function renderMist() {
             <div class="ec-ex">${escapeHtml(m.explain)}</div>
             <div class="ec-mrow"><button class="ec-link" data-ma="say">听正确的说法</button><button class="ec-link ec-muted" data-ma="del">删除</button></div>
         </div>`).join('')
-        : '<div class="ec-empty">还没有记录。<br>你在聊天里发的英文会自动检查（要先在设置里选好分析模型）。</div>';
+        : '<div class="ec-empty">还没有记录。<br>你在聊天里发的英文会自动检查。</div>';
 }
 
 function initMist() {
