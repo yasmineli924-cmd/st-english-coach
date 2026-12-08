@@ -1,24 +1,26 @@
-import { data, save, settings } from './settings.js';
-import { speak, stop } from './tts.js';
-import { wordHtml } from './vocab.js';
-import { escapeHtml, errorText, toast } from './util.js';
+import { data, save } from './settings.js';
+import { ask, enqueue, hasProfile, parseJson, PROMPTS } from './llm.js';
+import { escapeRegex, normWord, shuffle } from './util.js';
 
 const DAY = 24 * 60 * 60 * 1000;
 const BOX_DAYS = [0, 1, 2, 4, 7, 15, 30, 60];
-const SESSION_SIZE = 20;
+
+// ---------- Spaced repetition ----------
 
 export function reviewable() {
     return data().words.filter((w) => w.status === 'ok' && w.info?.zh);
 }
 
-export function dueWords() {
-    const now = Date.now();
-    return reviewable()
-        .filter((w) => (w.srs?.due || 0) <= now)
-        .sort((a, b) => (a.srs?.due || 0) - (b.srs?.due || 0));
+export function isDue(w) {
+    return w.status === 'ok' && !!w.info?.zh && (w.srs?.due || 0) <= Date.now();
 }
 
-function grade(word, known) {
+export function dueWords() {
+    return reviewable().filter(isDue).sort((a, b) => (a.srs?.due || 0) - (b.srs?.due || 0));
+}
+
+export function grade(word, known) {
+    if (!word) return;
     word.srs = word.srs || { box: 0, due: 0 };
     if (known) {
         word.srs.box = Math.min(word.srs.box + 1, BOX_DAYS.length - 1);
@@ -30,217 +32,157 @@ function grade(word, known) {
     save();
 }
 
-function shuffle(list) {
-    const a = [...list];
-    for (let i = a.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [a[i], a[j]] = [a[j], a[i]];
+// ---------- Questions ----------
+// A question: { type, audio?, text?, word?, sentence?, zh?, options: [...], answer: 0, alt?, wordId? }
+// Types: listen-choose, listen-blank, listen-meaning, en2zh, zh2en.
+
+function othersWith(pool, self, label, n) {
+    const seen = new Set([normWord(label(self))]);
+    const out = [];
+    for (const x of shuffle(pool)) {
+        if (out.length >= n) break;
+        const l = label(x);
+        if (!l || seen.has(normWord(l))) continue;
+        seen.add(normWord(l));
+        out.push(l);
     }
-    return a;
+    return out;
 }
 
-function sayWord(word, slow = false) {
-    const text = `${word.text}. ${word.sentence || ''}`.trim();
-    const rate = slow ? (Number(settings().slowRate) || 0.75) : 1;
-    speak(text, { rate, owner: 'review' }).catch((e) => toast(errorText(e), 'error'));
-}
-
-function answerHtml(w, withSentence = true) {
-    const i = w.info || {};
-    return `
-        <div class="ec-answer">
-            <div class="ec-answer-word"><b>${escapeHtml(w.text)}</b>
-                ${i.ipa ? `<span class="ec-ipa">${escapeHtml(i.ipa)}</span>` : ''}
-                ${i.pos ? `<span class="ec-pos">${escapeHtml(i.pos)}</span>` : ''}</div>
-            <div class="ec-zh">${escapeHtml(i.zh)}</div>
-            ${i.zh_more ? `<div class="ec-muted">${escapeHtml(i.zh_more)}</div>` : ''}
-            ${i.en ? `<div class="ec-en">${escapeHtml(i.en)}</div>` : ''}
-            ${i.note ? `<div class="ec-note">${escapeHtml(i.note)}</div>` : ''}
-            ${withSentence ? `<div class="ec-sentence">${wordHtml(w.text, w.sentence)}</div>` : ''}
-        </div>`;
-}
-
-/** Flash cards (R1) and listening cards (R2). */
-export function startCards(container, { listen = false, onExit }) {
-    let queue = dueWords().slice(0, SESSION_SIZE).map((w) => w.id);
-    let practice = false;
-    if (!queue.length) {
-        queue = shuffle(reviewable()).slice(0, SESSION_SIZE).map((w) => w.id);
-        practice = true;
-    }
-    if (!queue.length) {
-        container.innerHTML = '<div class="ec-empty">No words with meanings yet. Long-press words in the chat to save them.</div><button class="ec-btn" data-r="exit">Back</button>';
-        container.querySelector('[data-r="exit"]').onclick = onExit;
-        return;
-    }
-    const again = new Set();
-    let known = 0;
-    let unknown = 0;
-    let revealed = false;
-
-    const current = () => data().words.find((w) => w.id === queue[0]);
-
-    function render() {
-        while (queue.length && !current()) queue.shift();
-        const w = current();
-        if (!w) {
-            stop();
-            container.innerHTML = `
-                <div class="ec-done">Done. Known ${known} · Again ${unknown}</div>
-                <button class="ec-btn ec-primary" data-r="exit">Back</button>`;
-            return;
-        }
-        const front = listen
-            ? `<div class="ec-listen-front">
-                    <button class="ec-btn ec-big" data-r="play"><i class="fa-solid fa-play"></i><span>Play</span></button>
-                    <button class="ec-btn" data-r="slow"><i class="fa-solid fa-gauge-simple-low"></i><span>Slow</span></button>
-               </div>`
-            : `<div class="ec-card-front">
-                    <div class="ec-card-word">${escapeHtml(w.text)}
-                        <button class="ec-btn ec-icon" data-r="play" title="Play"><i class="fa-solid fa-volume-high"></i></button></div>
-                    <div class="ec-sentence">${wordHtml(w.text, w.sentence)}</div>
-               </div>`;
-        container.innerHTML = `
-            <div class="ec-review-head">
-                <span>${listen ? 'Listen' : 'Cards'}${practice ? ' (extra practice)' : ''} · ${queue.length} left</span>
-                <button class="ec-btn" data-r="exit">Exit</button>
-            </div>
-            ${front}
-            ${revealed ? answerHtml(w, listen) : ''}
-            <div class="ec-review-actions">
-                ${revealed
-        ? `<button class="ec-btn ec-bad" data-r="no">Don't know</button><button class="ec-btn ec-good" data-r="yes">Know</button>`
-        : '<button class="ec-btn ec-primary" data-r="show">Show answer</button>'}
-            </div>`;
-        if (listen && !revealed) sayWord(w);
-    }
-
-    container.onclick = (e) => {
-        const act = e.target.closest('[data-r]')?.dataset.r;
-        if (!act) return;
-        const w = current();
-        if (act === 'exit') { stop(); onExit(); return; }
-        if (act === 'play' && w) { sayWord(w); return; }
-        if (act === 'slow' && w) { sayWord(w, true); return; }
-        if (act === 'show') { revealed = true; render(); return; }
-        if ((act === 'yes' || act === 'no') && w) {
-            const ok = act === 'yes';
-            if (!practice || !ok) grade(w, ok);
-            queue.shift();
-            if (ok) known++;
-            else {
-                unknown++;
-                if (!again.has(w.id)) {
-                    again.add(w.id);
-                    queue.push(w.id);
-                }
-            }
-            revealed = false;
-            render();
-        }
+function wordQuestionSet(w, pool, mainType) {
+    const zhOpts = [w.info.zh, ...othersWith(pool, w, (x) => x.info?.zh, 3)];
+    const enOpts = [w.text, ...othersWith(pool, w, (x) => x.text, 3)];
+    const make = {
+        en2zh: { type: 'en2zh', word: w.text, sentence: w.sentence, options: zhOpts, answer: 0, wordId: w.id },
+        zh2en: { type: 'zh2en', zh: w.info.zh, options: enOpts, answer: 0, wordId: w.id },
+        'listen-meaning': { type: 'listen-meaning', audio: w.text, options: zhOpts, answer: 0, wordId: w.id },
     };
-    render();
+    const main = make[mainType];
+    return { ...main, alt: mainType === 'zh2en' ? make.en2zh : make.zh2en };
 }
 
-/** Multiple-choice quiz (R3): every word must be answered correctly; a wrong one comes back with the other question type. */
-export function startQuiz(container, { onExit }) {
+/** Questions for a notebook round: due words first, then others. */
+export function wordQuestions(limit = 8) {
     const pool = reviewable();
-    if (pool.length < 4) {
-        container.innerHTML = '<div class="ec-empty">Save at least 4 words with meanings to start a quiz.</div><button class="ec-btn" data-r="exit">Back</button>';
-        container.querySelector('[data-r="exit"]').onclick = onExit;
-        return;
-    }
+    if (pool.length < 4) return [];
     const due = dueWords();
-    const picked = [...due, ...shuffle(pool.filter((w) => !due.includes(w)))].slice(0, 10);
-    let queue = shuffle(picked).map((w, i) => ({ id: w.id, type: i % 2 ? 'zh2en' : 'en2zh' }));
-    const total = queue.length;
-    let cleared = 0;
-    let wrongCount = 0;
-    let answered = null; // index chosen for the current question
+    const picked = [...due, ...shuffle(pool.filter((w) => !due.includes(w)))].slice(0, limit);
+    const types = ['en2zh', 'listen-meaning', 'zh2en'];
+    return shuffle(picked).map((w, i) => wordQuestionSet(w, pool, types[i % types.length]));
+}
 
-    function optionsFor(q, w) {
-        const others = shuffle(pool.filter((x) => x.id !== w.id));
-        const label = (x) => (q.type === 'en2zh' ? x.info.zh : x.text);
-        const seen = new Set([label(w)]);
-        const opts = [w];
-        for (const x of others) {
-            if (opts.length >= 4) break;
-            if (seen.has(label(x))) continue;
-            seen.add(label(x));
-            opts.push(x);
-        }
-        return shuffle(opts).map((x) => ({ id: x.id, text: label(x) }));
-    }
+const STOP = new Set(('the a an and or but so to of in on at for with from by about into over after before this that these those '
+    + 'there their they them then than what when where which while who whom whose will would could should shall have has had '
+    + 'just like your yours you are was were been being does did done doing very really some more most much many such only '
+    + 'also even still well here okay yeah gonna wanna it\'s i\'m don\'t can\'t won\'t that\'s you\'re').split(/\s+/));
 
-    let options = [];
+function contentWords(line) {
+    return (line.match(/[A-Za-z][A-Za-z']{3,}/g) || []).filter((w) => !STOP.has(w.toLowerCase()));
+}
 
-    function render() {
-        const q = queue[0];
-        if (!q) {
-            stop();
-            container.innerHTML = `
-                <div class="ec-done">All ${total} correct. Wrong answers along the way: ${wrongCount}</div>
-                <button class="ec-btn ec-primary" data-r="exit">Back</button>`;
-            return;
-        }
-        const w = data().words.find((x) => x.id === q.id);
-        if (!w) { queue.shift(); render(); return; }
-        if (answered === null) options = optionsFor(q, w);
-        const prompt = q.type === 'en2zh'
-            ? `<div class="ec-card-word">${escapeHtml(w.text)}
-                    <button class="ec-btn ec-icon" data-r="play" title="Play"><i class="fa-solid fa-volume-high"></i></button></div>
-               <div class="ec-muted">Choose the meaning</div>`
-            : `<div class="ec-card-word ec-zh">${escapeHtml(w.info.zh)}</div><div class="ec-muted">Choose the English</div>`;
-        container.innerHTML = `
-            <div class="ec-review-head">
-                <span>Quiz · cleared ${cleared} / ${total}</span>
-                <button class="ec-btn" data-r="exit">Exit</button>
-            </div>
-            ${prompt}
-            <div class="ec-options">
-                ${options.map((o, i) => {
-        let cls = '';
-        if (answered !== null) {
-            if (o.id === w.id) cls = 'ec-good';
-            else if (i === answered) cls = 'ec-bad';
-        }
-        return `<button class="ec-btn ec-option ${cls}" data-r="opt" data-i="${i}">${escapeHtml(o.text)}</button>`;
-    }).join('')}
-            </div>
-            ${answered !== null && options[answered].id !== w.id ? '<button class="ec-btn ec-primary" data-r="next">Next</button>' : ''}`;
-    }
-
-    container.onclick = (e) => {
-        const el = e.target.closest('[data-r]');
-        const act = el?.dataset.r;
-        if (!act) return;
-        if (act === 'exit') { stop(); onExit(); return; }
-        const q = queue[0];
-        const w = q && data().words.find((x) => x.id === q.id);
-        if (act === 'play' && w) { speak(w.text, { owner: 'review' }).catch((err) => toast(errorText(err), 'error')); return; }
-        if (act === 'opt' && answered === null && w) {
-            answered = Number(el.dataset.i);
-            const ok = options[answered].id === w.id;
-            render();
-            if (ok) {
-                setTimeout(() => {
-                    queue.shift();
-                    cleared++;
-                    answered = null;
-                    render();
-                }, 600);
-            } else {
-                wrongCount++;
-                grade(w, false);
-            }
-            return;
-        }
-        if (act === 'next' && q) {
-            queue.shift();
-            queue.push({ id: q.id, type: q.type === 'en2zh' ? 'zh2en' : 'en2zh' });
-            answered = null;
-            render();
-        }
+function blankQuestion(line, vocabulary) {
+    const cands = contentWords(line).sort((a, b) => b.length - a.length);
+    const target = cands[0];
+    if (!target) return null;
+    const distract = shuffle(vocabulary.filter((w) => w !== target.toLowerCase())).slice(0, 3);
+    if (distract.length < 2) return null;
+    return {
+        type: 'listen-blank',
+        audio: line,
+        text: line.replace(new RegExp(`\\b${escapeRegex(target)}\\b`), '____'),
+        options: [target, ...distract],
+        answer: 0,
     };
-    render();
+}
+
+function localChatQuestions(lines, words, count) {
+    const vocabulary = [...new Set(lines.flatMap(contentWords).map((w) => w.toLowerCase()))];
+    const shortLines = lines.filter((l) => {
+        const n = l.split(/\s+/).length;
+        return n >= 3 && n <= 16;
+    });
+    const source = shortLines.length >= 2 ? shortLines : lines;
+    const out = [];
+    const pool = reviewable();
+    const wordQs = words.filter((w) => w.info?.zh && pool.length >= 4)
+        .map((w, i) => wordQuestionSet(w, pool, i % 2 ? 'zh2en' : 'en2zh'));
+    const listenCount = Math.max(count - Math.min(wordQs.length, Math.floor(count / 2)), 0);
+    for (const line of shuffle(source)) {
+        if (out.length >= listenCount) break;
+        const others = shuffle(lines.filter((l) => l !== line)).slice(0, 3);
+        const blank = blankQuestion(line, vocabulary);
+        if (others.length >= 2) {
+            const choose = { type: 'listen-choose', audio: line, options: [line, ...others], answer: 0 };
+            out.push(blank ? { ...choose, alt: blank } : choose);
+        } else if (blank) {
+            out.push(blank);
+        }
+    }
+    out.push(...wordQs.slice(0, count - out.length));
+    return shuffle(out);
+}
+
+function cleanOptions(correct, options) {
+    const seen = new Set([normWord(correct)]);
+    const rest = [];
+    for (const o of options) {
+        const s = String(o ?? '').trim();
+        if (!s || seen.has(normWord(s))) continue;
+        seen.add(normWord(s));
+        rest.push(s);
+    }
+    return [correct, ...rest].slice(0, 4);
+}
+
+function normQuestion(q, lines, words) {
+    if (!q || typeof q !== 'object' || !Array.isArray(q.options)) return null;
+    const type = String(q.type || '');
+    const line = lines[Number(q.line) - 1] || '';
+    const first = String(q.options[0] ?? '').trim();
+    const linkWord = (text) => words.find((w) => normWord(w.text) === normWord(text) || normWord(w.lemma) === normWord(text))?.id;
+    let out = null;
+    if (type === 'listen-choose' && line) {
+        out = { type, audio: line, options: cleanOptions(line, q.options.slice(1)) };
+    } else if (type === 'listen-blank' && line) {
+        const blank = String(q.blank || first).trim();
+        const re = new RegExp(`\\b${escapeRegex(blank)}\\b`, 'i');
+        if (blank && re.test(line)) out = { type, audio: line, text: line.replace(re, '____'), options: cleanOptions(blank, q.options.slice(1)) };
+    } else if (type === 'listen-meaning' && line && first) {
+        out = { type, audio: line, options: cleanOptions(first, q.options.slice(1)) };
+    } else if (type === 'en2zh' && q.word && first) {
+        out = { type, word: String(q.word).trim(), sentence: line, options: cleanOptions(first, q.options.slice(1)), wordId: linkWord(q.word) };
+    } else if (type === 'zh2en' && q.zh && first) {
+        out = { type, zh: String(q.zh).trim(), options: cleanOptions(first, q.options.slice(1)), wordId: linkWord(first) };
+    }
+    if (!out || out.options.length < 3) return null;
+    out.answer = 0;
+    return out;
+}
+
+async function llmChatQuestions(lines, words, count) {
+    const numbered = lines.slice(0, 40).map((l, i) => `${i + 1}. ${l.slice(0, 220)}`).join('\n');
+    const wordList = words.filter((w) => w.info?.zh).slice(0, 12).map((w) => `- ${w.text} — ${w.info.zh}`).join('\n');
+    const reply = await enqueue(() => ask(PROMPTS.quiz.system, PROMPTS.quiz.user(numbered, wordList, count), 2500));
+    const parsed = parseJson(reply);
+    const list = Array.isArray(parsed.questions) ? parsed.questions : [];
+    return list.map((q) => {
+        const main = normQuestion(q, lines, words);
+        if (!main) return null;
+        const alt = normQuestion(q.alt, lines, words);
+        if (alt && alt.type !== main.type) main.alt = alt;
+        return main;
+    }).filter(Boolean).slice(0, count);
+}
+
+/** Questions for a chat level, made from the lines heard in that level and the words saved from them. */
+export async function chatQuestions(lines, words, count = 6) {
+    if (hasProfile() && lines.length >= 2) {
+        try {
+            const qs = await llmChatQuestions(lines, words, count);
+            if (qs.length >= Math.min(3, count)) return { questions: qs, source: 'model' };
+        } catch (error) {
+            console.warn('[English Coach] quiz generation failed, using local questions', error);
+        }
+    }
+    return { questions: localChatQuestions(lines, words, count), source: 'local' };
 }

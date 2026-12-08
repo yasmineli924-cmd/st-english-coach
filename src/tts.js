@@ -1,5 +1,5 @@
 import { settings } from './settings.js';
-import { hash, toast } from './util.js';
+import { hash } from './util.js';
 
 // ---------- Audio cache (IndexedDB, falls back to memory) ----------
 
@@ -82,21 +82,21 @@ export function apiBase() {
 }
 
 export async function fishError(res) {
-    let msg = `Fish Audio error ${res.status}`;
+    let msg = `Fish Audio 出错（${res.status}）`;
     try {
         const j = await res.json();
-        msg += `: ${j.message || j.reason || JSON.stringify(j)}`;
+        msg += `：${j.message || j.reason || JSON.stringify(j)}`;
     } catch { /* not JSON */ }
-    if (res.status === 401) msg += ' — check the API key.';
-    if (res.status === 402) msg += ' — no credit on this key; try the s3-pro-free model.';
-    if (res.status === 429) msg += ' — too many requests at once, try again.';
+    if (res.status === 401) msg += '。请检查 API Key。';
+    if (res.status === 402) msg += '。这个 Key 没有余额，可以把语音模型换成 s3-pro-free。';
+    if (res.status === 429) msg += '。请求太频繁，稍后再试。';
     return msg;
 }
 
 export async function synthesize(text, speed) {
     const s = settings();
-    if (!s.apiKey) throw new Error('Fish Audio API key is empty (Extensions → English Coach).');
-    if (!s.voiceId) throw new Error('Voice ID is empty (Extensions → English Coach).');
+    if (!s.apiKey) throw new Error('还没填 Fish Audio 的 API Key（小手机 → 设置）');
+    if (!s.voiceId) throw new Error('还没填角色声音 ID（小手机 → 设置）');
     const sp = Number(speed ?? s.speed) || 1;
     const key = hash([s.ttsModel, s.voiceId, sp, text].join('|'));
     const cached = await cacheGet(key);
@@ -121,7 +121,7 @@ export async function synthesize(text, speed) {
     });
     if (!res.ok) throw new Error(await fishError(res));
     const raw = await res.blob();
-    if (!raw.size) throw new Error('Fish Audio returned empty audio.');
+    if (!raw.size) throw new Error('Fish Audio 返回了空的音频');
     const type = (res.headers.get('content-type') || '').startsWith('audio/') ? res.headers.get('content-type') : 'audio/mpeg';
     const blob = new Blob([raw], { type });
     cachePut(key, blob);
@@ -140,7 +140,13 @@ let unlocked = false;
 let pending = null;
 let objectUrl = null;
 let token = 0;
-const state = { owner: null, loading: null };
+const state = { owner: null, loading: null, duration: 0 };
+let onBlocked = null;
+
+/** Called when the browser blocks playback until the next tap. */
+export function setBlockedHandler(fn) {
+    onBlocked = fn;
+}
 const listeners = new Set();
 
 function notify() {
@@ -180,9 +186,26 @@ export function installAudioUnlock() {
     }
 }
 
+const endListeners = new Set();
+
+/** Called with the owner when a clip plays to the end (not when it is stopped). */
+export function onEnded(fn) {
+    endListeners.add(fn);
+}
+
 audio.addEventListener('ended', () => {
+    const owner = state.owner;
     state.owner = null;
     notify();
+    for (const fn of endListeners) {
+        try { fn(owner); } catch { /* ignore */ }
+    }
+});
+audio.addEventListener('loadedmetadata', () => {
+    if (Number.isFinite(audio.duration)) {
+        state.duration = audio.duration;
+        notify();
+    }
 });
 
 export function stop() {
@@ -217,7 +240,7 @@ async function playBlob(blob, rate, owner) {
     } catch (error) {
         if (error?.name === 'NotAllowedError') {
             pending = () => audio.play().catch(() => { });
-            toast('Tap anywhere to turn on audio.', 'warning');
+            onBlocked?.();
         } else {
             state.owner = null;
             notify();
@@ -226,12 +249,19 @@ async function playBlob(blob, rate, owner) {
     }
 }
 
+/** Fetches a clip into the cache ahead of time; errors are ignored. */
+export function prefetch(text) {
+    if (!text || !settings().apiKey || !settings().voiceId) return;
+    synthesize(text).catch(() => { });
+}
+
 /** Synthesizes (or loads from cache) and plays text. `owner` identifies the UI that started it. */
 export async function speak(text, { rate = 1, owner = 'speak' } = {}) {
     if (!text) return;
     stop();
     const my = token;
     state.loading = owner;
+    state.duration = 0;
     notify();
     try {
         const blob = await synthesize(text);

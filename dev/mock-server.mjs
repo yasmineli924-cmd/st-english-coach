@@ -53,6 +53,19 @@ function llmReply(messages) {
     if (system.includes('[EC:report]')) {
         return '## 常犯错误\n- 时态：说过去的事仍用现在时（1 次），如 go → went。\n\n## 语法点梳理\n**一般过去时**：动作发生在过去时用过去式。\n- I went to the park yesterday.\n\n## 需要注意\n- 句子里有 yesterday、last week 时检查动词。\n\n## 练习\n1. I bought a coffee this morning.（我今天早上买了杯咖啡。）';
     }
+    if (system.includes('[EC:quiz]')) {
+        const lines = [...user.matchAll(/^(\d+)\. (.+)$/gm)].map((m) => ({ n: Number(m[1]), t: m[2] }));
+        const qs = lines.slice(0, 4).map((l) => {
+            const w = (l.t.match(/[A-Za-z']{4,}/g) || ['word'])[0];
+            return {
+                type: 'listen-choose', line: l.n,
+                options: [l.t, l.t.replace(w, 'other'), `${l.t} Right?`, 'I have no idea.'],
+                alt: { type: 'listen-blank', line: l.n, blank: w, options: [w, 'water', 'later', 'butter'] },
+            };
+        });
+        qs.push({ type: 'zh2en', zh: '咖啡', options: ['coffee', 'copy', 'toffee', 'cough'], alt: { type: 'en2zh', word: 'coffee', line: 1, options: ['咖啡', '复印', '太妃糖', '咳嗽'] } });
+        return JSON.stringify({ questions: qs });
+    }
     if (system.includes('[EC:translate]')) {
         return '莱奥微笑着指向窗户。“你好！今天天气真好，不是吗？”';
     }

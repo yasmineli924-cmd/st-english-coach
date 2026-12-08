@@ -2,7 +2,7 @@ import { settings } from './settings.js';
 
 export class NoProfileError extends Error {
     constructor() {
-        super('Choose an analysis connection profile first (Extensions → English Coach).');
+        super('先在设置里选一个分析用的模型（在酒馆的「连接配置」里建好）');
         this.name = 'NoProfileError';
     }
 }
@@ -19,7 +19,7 @@ export async function ask(system, user, maxTokens = 800) {
     if (!hasProfile()) throw new NoProfileError();
     const ctx = SillyTavern.getContext();
     const service = ctx.ConnectionManagerRequestService;
-    if (!service) throw new Error('Connection Manager is not available in this SillyTavern build.');
+    if (!service) throw new Error('这个版本的酒馆没有「连接配置」功能');
     const result = await service.sendRequest(
         settings().profileId,
         [
@@ -30,7 +30,7 @@ export async function ask(system, user, maxTokens = 800) {
         { stream: false, extractData: true, includePreset: false, includeInstruct: true },
     );
     const text = typeof result === 'string' ? result : (result?.content ?? '');
-    if (!String(text).trim()) throw new Error('The analysis model returned an empty reply.');
+    if (!String(text).trim()) throw new Error('分析模型返回了空内容');
     return String(text);
 }
 
@@ -39,7 +39,7 @@ export function parseJson(text) {
     const cleaned = String(text).replace(/```(?:json)?/gi, '').trim();
     const start = cleaned.indexOf('{');
     const end = cleaned.lastIndexOf('}');
-    if (start === -1 || end <= start) throw new Error('The analysis model did not return JSON.');
+    if (start === -1 || end <= start) throw new Error('分析模型没有按格式返回');
     return JSON.parse(cleaned.slice(start, end + 1));
 }
 
@@ -95,5 +95,24 @@ export const PROMPTS = {
     translate: {
         system: '[EC:translate] Translate the English text into natural Simplified Chinese. Keep the paragraph breaks. Output only the translation.',
         user: (text) => text,
+    },
+    quiz: {
+        system: '[EC:quiz] You write a short listening and vocabulary quiz for a Chinese university student (about 4,500 English words) '
+            + 'who just had this conversation. Use only the given lines and words. Reply with one JSON object only, no markdown.',
+        user: (lines, words, count) => [
+            'Lines the student heard (numbered):',
+            lines,
+            '',
+            words ? `Words the student saved (word — meaning):\n${words}\n` : '',
+            `Make ${count} questions. Question types:`,
+            '- {"type":"listen-choose","line":N,"options":[4 English sentences: line N exactly, then 3 that sound almost the same but differ in one or two words]}',
+            '- {"type":"listen-blank","line":N,"blank":"one useful word copied exactly from line N","options":[that word, then 3 words that sound or look similar]}',
+            '- {"type":"listen-meaning","line":N,"options":[4 short Simplified Chinese meanings of line N; the first is correct]}',
+            '- {"type":"en2zh","word":"a saved word or a useful phrase from the lines","line":N,"options":[4 short Simplified Chinese meanings as used in line N; the first is correct]}',
+            '- {"type":"zh2en","zh":"Simplified Chinese meaning","options":[4 English words or phrases; the first is correct]}',
+            'The correct option is always first. Prefer short lines (3 to 14 words) and words a 4,500-word learner may not know. '
+                + 'Give every question an "alt": a question of a different type that tests the same line or word. '
+                + 'Return {"questions":[{...,"alt":{...}}]}.',
+        ].join('\n'),
     },
 };

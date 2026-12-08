@@ -10,9 +10,9 @@ const DEFAULTS = {
     speed: 1.0,
     // Listening
     autoPlay: true,
-    readMode: 'quotes', // 'quotes' | 'all'
     slowRate: 0.75,
     listenFirst: true,
+    showNarr: true,
     // Voice input
     showMic: true,
     asrEngine: 'fish', // 'fish' | 'browser'
@@ -22,13 +22,18 @@ const DEFAULTS = {
     profileId: '',
     analyzeMessages: true,
     reportEvery: 20,
+    levelEvery: 20,
+    // Floating button position (fraction of the window height)
+    fabTop: 0.62,
     // Notebook data
     data: {
         words: [],
         mistakes: [],
         reports: [],
+        favs: [],
         sinceReport: 0,
         checked: 0,
+        stats: { day: '', heard: 0, saved: 0, streak: 0, lastDay: '' },
     },
 };
 
@@ -53,4 +58,34 @@ export function data() {
 
 export function save() {
     SillyTavern.getContext().saveSettingsDebounced();
+}
+
+// ---------- Daily stats for the home screen ----------
+
+function dayKey(ts = Date.now()) {
+    const d = new Date(ts);
+    return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+}
+
+export function stats() {
+    const st = data().stats;
+    const today = dayKey();
+    if (st.day !== today) {
+        st.day = today;
+        st.heard = 0;
+        st.saved = 0;
+    }
+    if (st.lastDay && st.lastDay !== today && st.lastDay !== dayKey(Date.now() - 864e5)) st.streak = 0;
+    return st;
+}
+
+export function addStat(key, n = 1) {
+    const st = stats();
+    st[key] = (st[key] || 0) + n;
+    const today = dayKey();
+    if (st.lastDay !== today) {
+        st.streak = (st.lastDay === dayKey(Date.now() - 864e5) ? (st.streak || 0) : 0) + 1;
+        st.lastDay = today;
+    }
+    save();
 }

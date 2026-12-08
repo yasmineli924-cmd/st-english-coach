@@ -1,11 +1,11 @@
 {
-    "display_name": "English Coach",
+    "display_name": "English Coach 英语小手机",
     "loading_order": 100,
     "requires": [],
     "optional": [],
     "js": "index.js",
     "css": "style.css",
     "author": "personal",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "homePage": "https://github.com/yasmineli924-cmd/st-english-coach"
 }
