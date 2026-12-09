@@ -1,6 +1,6 @@
 export const MODULE = 'englishCoach';
 // Keep in step with manifest.json; shown in the settings so the running version can be checked.
-export const VERSION = '0.4.1';
+export const VERSION = '0.4.2';
 
 const DEFAULTS = {
     enabled: true,
@@ -22,6 +22,9 @@ const DEFAULTS = {
     autoSend: false,
     // Rules added to every character reply: no speaking for the user, no translations
     forceRules: true,
+    // How many lines the character may say per reply (0 = as the preset says), and ignore the preset's length
+    maxLines: 1,
+    shortReply: true,
     // Analysis model on the chat's own connection (same URL and key): '' = the chat model
     analysisModel: '',
     modelList: [],
