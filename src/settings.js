@@ -1,4 +1,6 @@
 export const MODULE = 'englishCoach';
+// Keep in step with manifest.json; shown in the settings so the running version can be checked.
+export const VERSION = '0.4.1';
 
 const DEFAULTS = {
     enabled: true,

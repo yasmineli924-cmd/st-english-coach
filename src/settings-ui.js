@@ -1,4 +1,4 @@
-import { data, save, settings } from './settings.js';
+import { data, save, settings, VERSION } from './settings.js';
 import * as tts from './tts.js';
 import { retryPending } from './vocab.js';
 import { generateReport } from './mistakes.js';
@@ -59,7 +59,7 @@ const GROUPS = [
         title: '数据',
         fields: [],
         actions: [['csv', '导出生词本（CSV）'], ['copy-csv', '复制生词本（CSV）']],
-        note: '生词、收藏、错误和总结都存在酒馆的设置里，跟着酒馆的数据一起备份。',
+        note: `生词、收藏、错误和总结都存在酒馆的设置里，跟着酒馆的数据一起备份。<br>当前运行的版本：${VERSION}`,
     },
 ];
 
@@ -267,7 +267,7 @@ function mountDrawer() {
     host.insertAdjacentHTML('beforeend', `
     <div id="english_coach_settings" class="inline-drawer">
         <div class="inline-drawer-toggle inline-drawer-header">
-            <b>English Coach 英语小手机</b>
+            <b>English Coach 英语小手机 <small>v${VERSION}</small></b>
             <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
         </div>
         <div class="inline-drawer-content ec-st">

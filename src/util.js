@@ -63,9 +63,9 @@ export function cleanRaw(mes) {
 
 // Presets wrap their reasoning in tags like <thinking>; it must never reach the phone.
 const THINK = 'think|thinking|thought|thoughts|reasoning|reason|analysis|analyze|cot|plan|planning|reflection|reflect|scratchpad|inner_?monologue|思考|思维链|思维|思路|分析|推理|构思';
-const THINK_BLOCK = new RegExp(`<(${THINK})(?:\\s[^>]*)?>[\\s\\S]*?<\\/\\1\\s*>`, 'gi');
-const THINK_CLOSE = new RegExp(`<\\/(?:${THINK})\\s*>`, 'gi');
-const THINK_TO_END = new RegExp(`<(?:${THINK})(?:\\s[^>]*)?>[\\s\\S]*$`, 'i');
+const THINK_BLOCK = new RegExp(`<\\s*(${THINK})(?:\\s[^>]*)?>[\\s\\S]*?<\\s*\\/\\s*\\1\\s*>`, 'gi');
+const THINK_CLOSE = new RegExp(`<\\s*\\/\\s*(?:${THINK})\\s*>`, 'gi');
+const THINK_TO_END = new RegExp(`<\\s*(?:${THINK})(?:\\s[^>]*)?>[\\s\\S]*$`, 'i');
 // Tags presets put the story itself in, most common first.
 const BODY_TAGS = ['content', '正文', 'maintext', 'main_text', 'main', 'story', 'narrative', 'roleplay', 'reply', 'response', 'output', 'body'];
 // Ordinary HTML that may style the story; everything else in angle brackets is a preset's own block.
@@ -127,12 +127,37 @@ function stripBlocks(text, streaming, removed) {
  * story in <content> (or a similar tag), only what is inside it. Works the same for every preset,
  * because it reads the message as the model wrote it, not the page after the preset's regex scripts.
  */
+/** Tags written as &lt;thinking&gt; or with full-width brackets become real tags. */
+function normalizeTags(text) {
+    return text
+        .replace(/&lt;(\/?\s*[A-Za-z_一-鿿][^&<>\n]{0,40}?)&gt;/gi, '<$1>')
+        .replace(/＜(\/?\s*[A-Za-z_一-鿿][^＜＞<>\n]{0,40}?)＞/g, '<$1>');
+}
+
+/** SillyTavern's own reasoning delimiters (Advanced Formatting → Reasoning), when they are custom. */
+function stDelimiters() {
+    try {
+        const r = globalThis.SillyTavern?.getContext?.().powerUserSettings?.reasoning;
+        const prefix = String(r?.prefix || '').trim();
+        const suffix = String(r?.suffix || '').trim();
+        // Only a real marker such as 【思考结束】, never bare punctuation that ordinary text also has.
+        return suffix.length >= 3 && /\p{L}/u.test(suffix) ? { prefix, suffix } : null;
+    } catch {
+        return null;
+    }
+}
+
 function withoutReasoning(raw) {
-    let text = String(raw || '').replace(/\r/g, '').replace(/<!--[\s\S]*?(?:-->|$)/g, '');
+    let text = normalizeTags(String(raw || '').replace(/\r/g, '')).replace(/<!--[\s\S]*?(?:-->|$)/g, '');
     text = text.replace(THINK_BLOCK, '\n');
     // Some models start inside their reasoning, so only the closing tag is there.
     const orphan = lastMatch(text, THINK_CLOSE);
     if (orphan) text = text.slice(orphan.index + orphan[0].length);
+    const st = stDelimiters();
+    if (st && !/^<\s*\/?\s*(?:think|thinking|reasoning)\s*>$/i.test(st.suffix)) {
+        const at = text.lastIndexOf(st.suffix);
+        if (at >= 0) text = text.slice(at + st.suffix.length);
+    }
     return text;
 }
 
@@ -163,14 +188,19 @@ export function extractBody(raw, { streaming = false } = {}) {
 
 const ZH_SAY = /说|讲|问|答|喊|嚷|吼|叫道|笑道|叹道|骂道|怒道|开口|嘟囔|嘀咕|低语|回应|插嘴|道(?=\s*[：:，,]|\s*$)/;
 const EN_SAY = /\b(?:said|says|say|told|tells|spoke|speaks|began|begins|cried|cries|replied|replies|(?:ask|whisper|shout|call|add|mutter|murmur|answer|laugh|yell|growl|sigh|continue|interrupt|exclaim|chuckle|grumble|hiss|tease|greet|joke|insist|explain|bark|purr|respond|scream|sneer|scoff|drawl|groan|warn|admit|declare|retort|gasp|offer|announce|snap)(?:s|es|ed|d|ped)?)\b/i;
-const THIRD_PERSON = /她|他|它|\b(?:she|he|they|her|his|him)\b/i;
+const HE = /他(?!们)|\b(?:he|him|his)\b/i;
+const SHE = /她(?!们)|\b(?:she|her)\b/i;
+const THEY = /他们|她们|它|\bthey\b/i;
 const SECOND_PERSON = /你|\byou\b/i;
 const FILLER = /^(?:然后|接着|随后|于是|这时|此时|同时|最后|说完|片刻后|过了一会儿?|and|then|finally)[，,\s]*/i;
 
-function mentions(text, names) {
-    return names.some((n) => (/^[\x20-\x7e]+$/.test(n)
-        ? new RegExp(`\\b${escapeRegex(n)}\\b`, 'i').test(text)
-        : text.includes(n)));
+function nameAt(text, names) {
+    let best = -1;
+    for (const n of names) {
+        const i = /^[\x20-\x7e]+$/.test(n) ? text.search(new RegExp(`\\b${escapeRegex(n)}\\b`, 'i')) : text.indexOf(n);
+        if (i >= 0 && (best < 0 || i < best)) best = i;
+    }
+    return best;
 }
 
 function firstSay(text) {
@@ -178,13 +208,48 @@ function firstSay(text) {
     return hits.sort((a, b) => a.index - b.index)[0] || null;
 }
 
+/** 'm', 'f' or '' from a character or persona description. */
+export function guessGender(text) {
+    const t = String(text || '');
+    // An explicit "性别：男", or "男，" right at the start where the card describes itself.
+    const tag = t.match(/(?:性别|gender|sex)\s*[:：]?\s*(男|女|male|female|man|woman|m|f)(?![a-z])/i)
+        || t.slice(0, 300).match(/(?:^|[，,、\s(（])(男|女)(?:性|生)?(?=[，,、。\s)）])/);
+    const byTag = tag ? (/^(男|male|man|m)$/i.test(tag[1]) ? 'm' : 'f') : '';
+    const m = (t.match(/他(?!们)|\b(?:he|him|his|himself)\b/gi) || []).length;
+    const f = (t.match(/她(?!们)|\b(?:she|her|hers|herself)\b/gi) || []).length;
+    const byWords = m >= 3 && m >= f * 2.5 ? 'm' : f >= 3 && f >= m * 2.5 ? 'f' : '';
+    if (byTag && byWords && byTag !== byWords) return '';
+    return byTag || byWords;
+}
+
 /**
- * Decides who says the quote at text[start, end): 'char', 'npc' or 'user'.
- * Someone else only counts when a speech verb names a speaker who is not the character;
- * a line with no clear speaker is the character's.
+ * Who the speaker words point at: the first name or pronoun in them.
+ * A pronoun of the other gender than the character is someone else (the user's persona or an NPC);
+ * those answers end in '?', because they rest on a guess of the genders.
+ */
+function whoIn(subject, names, genders) {
+    const hits = [
+        ['char', nameAt(subject, names.char)],
+        ['user', nameAt(subject, names.user)],
+        ['user', subject.search(SECOND_PERSON)],
+        ['char', subject.search(THEY)],
+        ['m', subject.search(HE)],
+        ['f', subject.search(SHE)],
+    ].filter(([, i]) => i >= 0).sort((a, b) => a[1] - b[1]);
+    if (!hits.length) return null;
+    const who = hits[0][0];
+    if (who !== 'm' && who !== 'f') return who;
+    if (!genders?.char || who === genders.char) return 'char';
+    return genders.user === who ? 'user?' : 'npc?';
+}
+
+/**
+ * Decides who says the quote at text[start, end): 'char', 'npc' or 'user' (or 'npc?' / 'user?'
+ * when only a pronoun's gender says so). Someone else only counts when the words next to the
+ * quote point at them; a line with no clear speaker is the character's.
  * While streaming it returns 'wait' when the words right after the quote are not written yet.
  */
-function speakerOf(text, start, end, names, streaming = false) {
+function speakerOf(text, start, end, names, streaming = false, genders = null) {
     const before = text.slice(Math.max(0, start - 240), start);
     const cut = lastMatch(before, /[\n。！？!?"”」』…]|\.(?=\s)/g);
     const pre = before.slice(cut ? cut.index + 1 : 0).trim();
@@ -205,8 +270,8 @@ function speakerOf(text, start, end, names, streaming = false) {
     if (verb && !/\p{L}/u.test(subject)) subject = clause.slice(verb.index + verb[0].length);
     subject = subject.replace(FILLER, '');
     if (!/\p{L}/u.test(subject)) return 'char';
-    if (mentions(subject, names.char) || THIRD_PERSON.test(subject)) return 'char';
-    if (mentions(subject, names.user) || SECOND_PERSON.test(subject)) return 'user';
+    const who = whoIn(subject, names, genders);
+    if (who) return who;
     return verb ? 'npc' : 'char';
 }
 
@@ -231,13 +296,28 @@ function isSpeechTag(text) {
  * including what other people (NPCs) say. A line the character says in Chinese becomes a voice
  * message with `zh` set and no English `text` yet: the chat screen has it turned into English.
  * `names`: { char: [...], user: [...] } to tell the character's lines from other people's.
+ * `genders`: { char, user } as 'm' / 'f' / '', so "她说" is not the character's line when the
+ * character is a man (it is the user's persona or an NPC). Ignored if it would leave no line at all.
  * `strict`: the rules ask for the character's lines in double quotes, so 「」 lines are narration
  * (unless the reply has no double-quoted lines at all).
  * `streaming`: the text is still being written, so only finished parts are returned
  * (closed quotes and the narration before them, or complete lines when there are no quotes).
  */
-export function splitMessage(source, { streaming = false, names = null, strict = false } = {}) {
+export function splitMessage(source, opts = {}) {
+    const first = splitOnce(source, opts);
+    // The genders are only a guess from the cards: if they leave the character no line at all, drop them.
+    if (!opts.streaming && first.guessed && !first.segs.some((s) => s.t === 'voice')) {
+        return splitOnce(source, { ...opts, genders: null }).segs;
+    }
+    return first.segs;
+}
+
+// A scene header such as 『星期四 - 2005 - 1月 - 13日 - 19:42 - 伦敦』 is not speech.
+const isHeader = (inner) => /\d{1,2}[:：]\d{2}/.test(inner) && /[-|｜/]/.test(inner) || inner.split(/\s[-|｜·]\s/).length >= 3;
+
+function splitOnce(source, { streaming = false, names = null, strict = false, genders = null } = {}) {
     let text = String(source || '').replace(/\r/g, '');
+    let guessed = false;
     const who = { char: names?.char || [], user: names?.user || [] };
     const out = [];
     const pushNarr = (s) => {
@@ -271,10 +351,11 @@ export function splitMessage(source, { streaming = false, names = null, strict =
         const inner = m[1] ?? m[2] ?? m[3] ?? m[4];
         const corner = m[3] !== undefined || m[4] !== undefined;
         const end = m.index + m[0].length;
-        if (corner && strict && hasDouble) { settled = end; continue; }
-        const speaker = speakerOf(text, m.index, end, who, streaming);
+        if ((corner && strict && hasDouble) || isHeader(inner)) { settled = end; continue; }
+        const speaker = speakerOf(text, m.index, end, who, streaming, genders);
         if (speaker === 'wait') { settled = m.index; break; }
         settled = end;
+        if (speaker.endsWith('?')) guessed = true;
         if (speaker !== 'char') continue;
         pushNarr(text.slice(last, m.index));
         pushVoice(inner);
@@ -285,9 +366,9 @@ export function splitMessage(source, { streaming = false, names = null, strict =
     } else {
         if (streaming) {
             // A quote may still be open, or the last line unfinished: wait for more text.
-            if (/["“「『]/.test(text)) return [];
+            if (/["“「『]/.test(text)) return { segs: [], guessed };
             const cut = text.lastIndexOf('\n');
-            if (cut < 0) return [];
+            if (cut < 0) return { segs: [], guessed };
             text = text.slice(0, cut);
         }
         // No English dialogue in quotes: *actions* and Chinese lines are narration, English lines are speech.
@@ -301,9 +382,10 @@ export function splitMessage(source, { streaming = false, names = null, strict =
             }
         }
     }
-    return out.filter((s, i) => s.t === 'voice'
+    const segs = out.filter((s, i) => s.t === 'voice'
         ? !!(s.text || s.zh)
         : !(out[i - 1]?.t === 'voice' && out[i + 1]?.t === 'voice' && isSpeechTag(s.text)));
+    return { segs, guessed };
 }
 
 export function splitSentences(text) {

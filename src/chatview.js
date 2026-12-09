@@ -8,7 +8,7 @@ import {
     WAVE, close, go, header, ic, isOpen, openMenu, onLongPress, registerScreen, setFabBadge, toast, wordsHtml,
 } from './phone.js';
 import {
-    bodyFinished, cleanRaw, errorText, escapeHtml, estSeconds, extractBody, hash, hasCjk, hasLatin, nameParts, normWord, parseTime,
+    bodyFinished, cleanRaw, errorText, escapeHtml, estSeconds, extractBody, guessGender, hash, hasCjk, hasLatin, nameParts, normWord, parseTime,
     persistChat, setGenerating, splitMessage, timeLabel, uid,
 } from './util.js';
 
@@ -42,12 +42,30 @@ function messageText(mesId) {
     return extractBody(ctx().chat[mesId]?.mes);
 }
 
+let genderCache = { key: null, value: null };
+
+/** The character's and the persona's gender, guessed from their descriptions. */
+function genders() {
+    const c = ctx();
+    const key = `${c.characterId}|${c.groupId || ''}|${c.name1}`;
+    if (genderCache.key !== key) {
+        let value = null;
+        try {
+            const f = c.groupId ? null : c.getCharacterCardFields?.();
+            if (f) value = { char: guessGender(`${f.description || ''}\n${f.personality || ''}`), user: guessGender(f.persona) };
+        } catch { /* older SillyTavern */ }
+        genderCache = { key, value };
+    }
+    return genderCache.value;
+}
+
 /** Who is who in a reply, to tell the character's lines from what other people say. */
 function splitOpts(msg) {
     const c = ctx();
     return {
         names: { char: [...nameParts(msg?.name), ...nameParts(c.name2)], user: nameParts(c.name1) },
         strict: !!(settings().enabled && settings().forceRules),
+        genders: genders(),
     };
 }
 
@@ -684,6 +702,7 @@ function initEvents() {
     const { eventSource, eventTypes: E } = ctx();
     const on = (type, fn) => E[type] && eventSource.on(E[type], fn);
     on('CHAT_CHANGED', () => {
+        genderCache.key = null;
         unplayed.clear();
         showText.clear();
         showZh.clear();
