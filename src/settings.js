@@ -1,6 +1,6 @@
 export const MODULE = 'englishCoach';
 // Keep in step with manifest.json; shown in the settings so the running version can be checked.
-export const VERSION = '0.4.2';
+export const VERSION = '0.4.3';
 
 const DEFAULTS = {
     enabled: true,
@@ -25,6 +25,8 @@ const DEFAULTS = {
     // How many lines the character may say per reply (0 = as the preset says), and ignore the preset's length
     maxLines: 1,
     shortReply: true,
+    // Narration in Chinese, the character's spoken words in English
+    zhNarration: true,
     // Analysis model on the chat's own connection (same URL and key): '' = the chat model
     analysisModel: '',
     modelList: [],

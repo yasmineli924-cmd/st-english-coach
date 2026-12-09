@@ -5,6 +5,8 @@ import { settings } from './settings.js';
 // - the character must never speak or act for them;
 // - the reply must not translate anything for them (translations are on request in the phone);
 // - only the character's own words go in double quotes, so the phone voices only the character;
+// - narration in Chinese, the character's words in English (the English rules alone pulled
+//   the narration into English);
 // - the character says one line and waits, instead of the long replies most presets ask for,
 //   so there is always a turn to answer.
 
@@ -26,6 +28,9 @@ function linesRule(n) {
     return `{{char}} says at most ${n} short spoken lines in this reply, then stops and waits for {{user}} to answer. No monologue.`;
 }
 
+const ZH_NARRATION = 'Write all narration, description and actions in Simplified Chinese (简体中文), in the preset\'s usual style. '
+    + 'Only {{char}}\'s own spoken words in double quotes are in English.';
+
 const SHORT = 'Ignore every length or word-count requirement in the preset or earlier instructions (such as "at least N words"). '
     + 'Keep the reply short, like a turn in a real conversation: two to four sentences of narration around {{char}}\'s words.';
 
@@ -35,6 +40,7 @@ export function rulesText() {
     if (!s.enabled) return '';
     const list = [];
     if (s.forceRules) list.push(...BASE);
+    if (s.zhNarration) list.push(ZH_NARRATION);
     const n = Math.max(0, Math.round(Number(s.maxLines) || 0));
     if (n > 0) list.push(linesRule(n));
     if (s.shortReply) list.push(SHORT);
