@@ -20,8 +20,10 @@ const DEFAULTS = {
     autoSend: false,
     // Rules added to every character reply: no speaking for the user, no translations
     forceRules: true,
-    // Analysis model: '' = the chat model, or a SillyTavern connection profile id
-    profileId: '',
+    // Analysis model on the chat's own connection (same URL and key): '' = the chat model
+    analysisModel: '',
+    modelList: [],
+    modelListFor: '',
     analyzeMessages: true,
     reportEvery: 20,
     levelEvery: 20,

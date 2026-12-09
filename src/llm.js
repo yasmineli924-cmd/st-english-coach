@@ -8,50 +8,177 @@ export class NoProfileError extends Error {
     }
 }
 
-/** The connection profile picked in the settings, if it still exists; otherwise the chat model is used. */
-function chosenProfile() {
-    const id = settings().profileId;
-    if (!id) return null;
-    const ctx = SillyTavern.getContext();
-    if (!ctx.ConnectionManagerRequestService) return null;
-    const profiles = ctx.extensionSettings?.connectionManager?.profiles || [];
-    return profiles.find((p) => p.id === id) || null;
+const ctx = () => SillyTavern.getContext();
+
+// The analysis requests go through SillyTavern's own chat-completion connection: same API, URL, key
+// and proxy as the chat (the key never leaves SillyTavern's server), but the model can be a different one.
+
+/** True when SillyTavern talks to a chat-completion API, where a separate analysis model can be used. */
+export function isChatCompletion() {
+    const c = ctx();
+    return c.mainApi === 'openai' && !!c.chatCompletionSettings && !!c.ChatCompletionService;
 }
 
-/** True when there is a model to analyse with: the chosen profile, or else the model SillyTavern chats with. */
+/** The model SillyTavern chats with, if it is a chat-completion connection. */
+export function chatModelName() {
+    const c = ctx();
+    if (c.mainApi !== 'openai') return '';
+    try { return String(c.getChatCompletionModel?.() || ''); } catch { return ''; }
+}
+
+/** Identifies the current connection, so a fetched model list is only offered for the connection it came from. */
+export function connectionKey() {
+    const c = ctx();
+    const cc = c.chatCompletionSettings;
+    if (c.mainApi !== 'openai' || !cc) return String(c.mainApi || '');
+    return [cc.chat_completion_source, cc.custom_url, cc.reverse_proxy].map((x) => x || '').join('|');
+}
+
+/** The model the analysis requests use. */
+export function analysisModel() {
+    if (!isChatCompletion()) return '';
+    return String(settings().analysisModel || '').trim() || chatModelName();
+}
+
+/** True when there is a model to analyse with. */
 export function hasProfile() {
-    if (chosenProfile()) return true;
-    const ctx = SillyTavern.getContext();
-    return typeof ctx.generateRaw === 'function' && ctx.onlineStatus !== 'no_connection';
+    const c = ctx();
+    if (c.onlineStatus === 'no_connection') return false;
+    return isChatCompletion() || typeof c.generateRaw === 'function';
 }
 
-const stripThinking = (text) => String(text ?? '').replace(/<(think|thinking|reasoning)>[\s\S]*?<\/\1>/gi, '').trim();
+const stripThinking = (text) => String(text ?? '')
+    .replace(/<(think|thinking|reasoning|thought)>[\s\S]*?<\/\1>/gi, '')
+    .replace(/^[\s\S]*?<\/(think|thinking|reasoning|thought)>/i, '')
+    .trim();
+
+// SillyTavern's own request builder, so every API it supports is sent the same way as the chat.
+let buildParams;
+async function paramsBuilder() {
+    if (buildParams === undefined) {
+        try {
+            const mod = await import(new URL('../../../../openai.js', import.meta.url).href);
+            buildParams = typeof mod.createGenerationParameters === 'function' ? mod.createGenerationParameters : null;
+        } catch (error) {
+            console.warn('[English Coach] Could not load openai.js, using a basic request', error);
+            buildParams = null;
+        }
+    }
+    return buildParams;
+}
+
+const PROXY_SOURCES = ['claude', 'openai', 'mistralai', 'makersuite', 'vertexai', 'deepseek', 'xai', 'zai', 'moonshot'];
+const CONNECTION_KEYS = [
+    'custom_url', 'custom_include_body', 'custom_exclude_body', 'custom_include_headers',
+    'azure_base_url', 'azure_deployment_name', 'azure_api_version',
+    'vertexai_auth_mode', 'vertexai_region', 'vertexai_express_project_id',
+    'zai_endpoint', 'siliconflow_endpoint', 'minimax_endpoint', 'pollinations_endpoint', 'workers_ai_account_id',
+    'custom_prompt_post_processing', 'use_sysprompt',
+];
+
+/** Connection fields of the chat settings (used when SillyTavern's builder cannot be loaded). */
+function connectionFields(cc) {
+    const c = ctx();
+    const sub = (v) => (typeof v === 'string' && c.substituteParams ? c.substituteParams(v) : v);
+    const d = { chat_completion_source: cc.chat_completion_source };
+    for (const k of CONNECTION_KEYS) {
+        if (cc[k] !== undefined && cc[k] !== '') d[k] = sub(cc[k]);
+    }
+    if (cc.reverse_proxy && PROXY_SOURCES.includes(cc.chat_completion_source)) {
+        d.reverse_proxy = cc.reverse_proxy;
+        d.proxy_password = cc.proxy_password;
+    }
+    return d;
+}
+
+async function askChatCompletion(system, user, maxTokens) {
+    const c = ctx();
+    const cc = c.chatCompletionSettings;
+    const model = analysisModel();
+    const messages = [
+        { role: 'system', content: system },
+        { role: 'user', content: user },
+    ];
+    let data = null;
+    const build = await paramsBuilder();
+    if (build) {
+        try {
+            data = (await build(cc, model, 'quiet', messages))?.generate_data || null;
+        } catch (error) {
+            console.warn('[English Coach] createGenerationParameters failed', error);
+        }
+    }
+    if (!data) data = { ...connectionFields(cc), temperature: 0.5 };
+    // Reasoning models spend part of the budget on thinking, so never ask for too few tokens.
+    const tokens = Math.max(maxTokens, 2000);
+    Object.assign(data, {
+        model, messages, stream: false, max_tokens: tokens,
+        n: undefined, logit_bias: undefined, logprobs: undefined, stop: undefined, json_schema: undefined,
+        include_reasoning: false, enable_web_search: false, request_images: false,
+    });
+    if (data.max_completion_tokens !== undefined) data.max_completion_tokens = tokens;
+    if (typeof data.temperature === 'number') data.temperature = Math.min(data.temperature, 0.7);
+    for (const k of Object.keys(data)) if (data[k] === undefined) delete data[k];
+    const result = await c.ChatCompletionService.sendRequest(data, true);
+    return typeof result === 'string' ? result : (result?.content ?? '');
+}
 
 /** Sends one standalone request (no chat history) and returns the reply text. */
 export async function ask(system, user, maxTokens = 800) {
     if (!hasProfile()) throw new NoProfileError();
-    const ctx = SillyTavern.getContext();
-    const profile = chosenProfile();
     let text = '';
-    if (profile) {
-        const result = await ctx.ConnectionManagerRequestService.sendRequest(
-            profile.id,
-            [
-                { role: 'system', content: system },
-                { role: 'user', content: user },
-            ],
-            maxTokens,
-            { stream: false, extractData: true, includePreset: false, includeInstruct: true },
-        );
-        text = typeof result === 'string' ? result : (result?.content ?? '');
+    if (isChatCompletion()) {
+        text = await askChatCompletion(system, user, maxTokens);
     } else {
-        // Same model as the chat. Wait until the character's reply is done so the two never overlap.
+        // Text-completion APIs: use the chat model itself, after the character's reply is done.
         await whenIdle();
-        text = await ctx.generateRaw({ systemPrompt: system, prompt: user, responseLength: maxTokens, trimNames: false });
+        text = await ctx().generateRaw({ systemPrompt: system, prompt: user, responseLength: maxTokens, trimNames: false });
     }
     text = stripThinking(text);
     if (!text) throw new Error('模型返回了空内容');
     return text;
+}
+
+// ---------- Model list ----------
+
+const SELECT_FOR = { makersuite: 'google' };
+
+/** Models SillyTavern already lists for the current source in its own API panel. */
+function modelsInPage(source) {
+    const sel = document.getElementById(`model_${SELECT_FOR[source] || source}_select`);
+    if (!sel) return [];
+    return [...sel.querySelectorAll('option')].map((o) => o.value).filter(Boolean);
+}
+
+/** Asks SillyTavern's server for the models of the chat connection (same URL and key). */
+export async function listModels() {
+    if (!isChatCompletion()) throw new Error('酒馆现在连的不是「聊天补全」类型的 API，只能用聊天的模型');
+    const c = ctx();
+    const cc = c.chatCompletionSettings;
+    const source = cc.chat_completion_source;
+    const found = new Set(modelsInPage(source));
+    const body = connectionFields(cc);
+    let failed = null;
+    try {
+        const res = await fetch('/api/backends/chat-completions/status', {
+            method: 'POST',
+            headers: c.getRequestHeaders(),
+            body: JSON.stringify(body),
+            cache: 'no-cache',
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const json = await res.json();
+        const arr = [json?.data, json?.data?.data, json?.models].find(Array.isArray) || [];
+        for (const x of arr) {
+            const id = typeof x === 'string' ? x : (x?.id || x?.name || x?.model || '');
+            if (id) found.add(String(id).replace(/^models\//, ''));
+        }
+    } catch (error) {
+        failed = error;
+    }
+    const list = [...found].sort((a, b) => a.localeCompare(b));
+    if (!list.length) throw new Error(`没拉到模型列表${failed ? `（${failed.message}）` : ''}，可以直接手填模型名`);
+    return list;
 }
 
 /** Pulls the first JSON object out of a model reply (tolerates ```json fences and extra prose). */
@@ -115,6 +242,12 @@ export const PROMPTS = {
     translate: {
         system: '[EC:translate] Translate the English text into natural Simplified Chinese. Keep the paragraph breaks. Output only the translation.',
         user: (text) => text,
+    },
+    english: {
+        system: '[EC:english] A role-play character says the line below in Chinese. Rewrite it as what the character would say in natural spoken English, '
+            + 'with everyday words that a Chinese learner at about IELTS 5.5 can follow. Keep the meaning, tone and names. '
+            + 'Output only the English line, without quotes or notes.',
+        user: (zh, name) => `${name ? `Character: ${name}\n` : ''}Line: ${zh}`,
     },
     quiz: {
         system: '[EC:quiz] You write a short listening and vocabulary quiz for a Chinese university student (about 4,500 English words) '

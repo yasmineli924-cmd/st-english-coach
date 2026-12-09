@@ -3,6 +3,7 @@ import * as tts from './tts.js';
 import { retryPending } from './vocab.js';
 import { generateReport } from './mistakes.js';
 import { applyEnabled, header, open, registerScreen } from './phone.js';
+import { chatModelName, connectionKey, listModels } from './llm.js';
 import { errorText, escapeHtml, formatDate, notify } from './util.js';
 
 const TTS_MODELS = ['s3-pro', 's3-pro-free', 's2.1-pro', 's2-pro', 's1'];
@@ -40,18 +41,19 @@ const GROUPS = [
     {
         title: '角色回复',
         fields: [
-            { k: 'forceRules', type: 'check', label: '强制规则（覆盖预设）', note: '每次角色回复前，在提示词最后加一段规则：不准替你说话、做动作或做决定；不准翻译，台词后面不加中文翻译，也不写角色看你听不懂就用中文解释，听不懂时只能换更简单的英语再说一遍。' },
+            { k: 'forceRules', type: 'check', label: '强制规则（覆盖预设）', note: '每次角色回复前，在提示词最后加一段规则：不准替你说话、做动作或做决定；不准翻译，台词后面不加中文翻译，也不写角色看你听不懂就用中文解释，听不懂时只能换更简单的英语再说一遍；只有角色本人说的话用双引号，NPC 说话用「」或写进叙述里，小手机只把角色本人的台词做成语音。' },
         ],
     },
     {
         title: '学习',
         fields: [
-            { k: 'profileId', type: 'profile', label: '分析用的模型', note: '默认直接用酒馆聊天用的模型，不用另外设置。查词、纠错、翻译、出题、总结都走它，每次单独发一条请求（不带聊天记录），等角色回完话再发。想换一个模型专门做分析，可以在酒馆的「连接配置」里建好，再在这里选。' },
+            { k: 'analysisModel', type: 'model', label: '分析用的模型' },
+            { k: 'analysisModel', type: 'text', label: '或者直接填模型名', ph: '留空 = 和聊天用同一个模型', note: '地址和密钥沿用酒馆当前的 API 连接，只有模型单独选：点「拉取模型列表」再选，或者直接填模型名。查词、纠错、中英互转、出题、总结都走这个模型，每次单独发一条请求（不带聊天记录），和角色回复同时进行。只有酒馆连的是「聊天补全」类型的 API 才能单独选；文本补全会直接用聊天的模型。' },
             { k: 'analyzeMessages', type: 'check', label: '检查我发的句子' },
             { k: 'levelEvery', type: 'number', label: '每聊几句闯一关', min: 5, max: 100 },
             { k: 'reportEvery', type: 'number', label: '攒几个错误总结一次', min: 0, max: 200, note: '填 0 就只在你点的时候总结。' },
         ],
-        actions: [['report', '现在总结一次'], ['retry', '重查没查到的词']],
+        actions: [['models', '拉取模型列表'], ['report', '现在总结一次'], ['retry', '重查没查到的词']],
     },
     {
         title: '数据',
@@ -74,9 +76,9 @@ function fieldHtml(f, st) {
             ? `<label class="checkbox_label"><input type="checkbox" ${attrs}> ${f.label}</label>${note}`
             : `<label class="ec-srow"><span class="ec-sl">${f.label}</span><input type="checkbox" class="ec-switch" ${attrs}></label>${note}`;
     }
-    if (f.type === 'select' || f.type === 'profile') {
+    if (f.type === 'select' || f.type === 'model') {
         const opts = f.type === 'select' ? f.options.map(([v, l]) => `<option value="${v}">${l}</option>`).join('') : '';
-        const sel = `<select class="${st ? 'text_pole' : 'ec-in'}" ${attrs} ${f.type === 'profile' ? 'data-profile' : ''}>${opts}</select>`;
+        const sel = `<select class="${st ? 'text_pole' : 'ec-in'}" ${attrs} ${f.type === 'model' ? 'data-model' : ''}>${opts}</select>`;
         return st
             ? `<label class="ec-st-field">${f.label}${sel}</label>${note}`
             : `<label class="ec-srow"><span class="ec-sl">${f.label}</span>${sel}</label>${note}`;
@@ -119,24 +121,37 @@ const fmt = (v) => `${Number(v).toFixed(2).replace(/0$/, '')}x`;
 
 // ---------- Sync ----------
 
-function fillProfiles(sel) {
-    const ctx = SillyTavern.getContext();
-    const service = ctx.ConnectionManagerRequestService;
-    const profiles = ctx.extensionSettings?.connectionManager?.profiles || [];
-    const current = settings().profileId;
-    const usable = service ? profiles.filter((p) => {
-        try { return service.isProfileSupported(p); } catch { return false; }
-    }) : [];
-    sel.innerHTML = '<option value="">和聊天用的一样</option>'
-        + usable.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join('');
-    sel.value = usable.some((p) => p.id === current) ? current : '';
+function fillModels(sel) {
+    const s = settings();
+    const chat = chatModelName();
+    const list = s.modelListFor === connectionKey() ? (s.modelList || []) : [];
+    const cur = String(s.analysisModel || '');
+    const opts = [['', `和聊天用的一样${chat ? `（${chat}）` : ''}`], ...list.map((m) => [m, m])];
+    if (cur && !list.includes(cur)) opts.push([cur, cur]);
+    sel.innerHTML = opts.map(([v, l]) => `<option value="${escapeHtml(v)}">${escapeHtml(l)}</option>`).join('');
+    sel.value = cur;
+}
+
+async function pullModels() {
+    try {
+        notify('正在拉取模型列表…');
+        const list = await listModels();
+        const s = settings();
+        s.modelList = list;
+        s.modelListFor = connectionKey();
+        save();
+        syncAll();
+        notify(`拉到 ${list.length} 个模型，在「分析用的模型」里选`, 'success');
+    } catch (error) {
+        notify(errorText(error), 'error');
+    }
 }
 
 function syncRoot(root) {
     const s = settings();
     root.querySelectorAll('[data-k]').forEach((el) => {
         const k = el.dataset.k;
-        if (el.dataset.profile !== undefined) { fillProfiles(el); return; }
+        if (el.dataset.model !== undefined) { fillModels(el); return; }
         if (el.type === 'checkbox') el.checked = !!s[k];
         else if (el !== document.activeElement) el.value = s[k] ?? '';
     });
@@ -227,6 +242,7 @@ async function onClick(e) {
         await tts.clearAudioCache();
         notify('语音缓存已清空');
     }
+    if (act === 'models') pullModels();
     if (act === 'report') generateReport();
     if (act === 'retry') {
         const n = retryPending();
@@ -242,10 +258,6 @@ function bind(root) {
     root.addEventListener('input', onInput);
     root.addEventListener('change', onInput);
     root.addEventListener('click', onClick);
-    root.querySelectorAll('[data-profile]').forEach((sel) => {
-        sel.addEventListener('pointerdown', () => fillProfiles(sel));
-        sel.addEventListener('focus', () => fillProfiles(sel));
-    });
     syncRoot(root);
 }
 
@@ -274,8 +286,9 @@ export function initSettingsUi() {
     bind(phoneRoot);
     mountDrawer();
 
+    // "Same as the chat" names the chat model, so refresh when the connection or model changes.
     const { eventSource, eventTypes } = SillyTavern.getContext();
-    for (const type of ['CONNECTION_PROFILE_CREATED', 'CONNECTION_PROFILE_UPDATED', 'CONNECTION_PROFILE_DELETED']) {
+    for (const type of ['CHATCOMPLETION_MODEL_CHANGED', 'CHATCOMPLETION_SOURCE_CHANGED', 'MAIN_API_CHANGED', 'ONLINE_STATUS_CHANGED']) {
         if (eventTypes[type]) eventSource.on(eventTypes[type], syncAll);
     }
 }

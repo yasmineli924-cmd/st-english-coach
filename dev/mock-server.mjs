@@ -34,8 +34,12 @@ function toneWav(seconds) {
     return buf;
 }
 
-const CHARACTER_REPLY = '*Leo smiles and points at the window.* "Hello! What a nice day, isn\'t it?" (你好！今天天气真好，不是吗？)\n\n'
-    + '*He picks up a paper cup.* "This is coffee. Do you want some coffee?"\n\n他耐心地等你回答。';
+// Shaped like a typical Chinese preset: reasoning, the story in <content>, then a status block.
+const CHARACTER_REPLY = '<thinking>\n用户刚进咖啡店。Leo 应该先打招呼，"Hello there" 这句放在开头。\n</thinking>\n'
+    + '<content>\nLeo 笑着指了指窗外。\n"Hello! What a nice day, isn\'t it?"\n'
+    + '店员在柜台后面喊道："Next customer, please!"\n'
+    + '他拿起一个纸杯，晃了晃：“要不要来杯咖啡？我请客。”\n他耐心地等你回答。\n</content>\n'
+    + '<StatusBlock>\n时间：上午10点\n地点：咖啡店\n"not a line"\n</StatusBlock>';
 
 function llmReply(messages) {
     const system = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n');
@@ -65,6 +69,9 @@ function llmReply(messages) {
         });
         qs.push({ type: 'zh2en', zh: '咖啡', options: ['coffee', 'copy', 'toffee', 'cough'], alt: { type: 'en2zh', word: 'coffee', line: 1, options: ['咖啡', '复印', '太妃糖', '咳嗽'] } });
         return JSON.stringify({ questions: qs });
+    }
+    if (system.includes('[EC:english]')) {
+        return 'Want a cup of coffee? It\'s on me.';
     }
     if (system.includes('[EC:translate]')) {
         return '莱奥微笑着指向窗户。“你好！今天天气真好，不是吗？”';
@@ -97,7 +104,7 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname === '/v1/models') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ object: 'list', data: [{ id: 'mock-model', object: 'model' }] }));
+        return res.end(JSON.stringify({ object: 'list', data: [{ id: 'mock-model', object: 'model' }, { id: 'mock-fast', object: 'model' }] }));
     }
 
     if (url.pathname === '/v1/chat/completions' && req.method === 'POST') {
@@ -108,7 +115,7 @@ const server = http.createServer(async (req, res) => {
         const tag = (messages.find((m) => m.role === 'system')?.content.match(/\[EC:\w+\]/) || ['chat'])[0];
         const rulesAt = messages.findIndex((m) => String(m.content).includes('English practice rules'));
         const rules = rulesAt < 0 ? 'none' : `${rulesAt + 1}/${messages.length} role=${messages[rulesAt].role}`;
-        console.log(`[mock] LLM ${tag} stream=${!!json.stream} max_tokens=${json.max_tokens} rules=${rules}`);
+        console.log(`[mock] LLM ${tag} model=${json.model} stream=${!!json.stream} max_tokens=${json.max_tokens} rules=${rules}`);
         if (json.stream) {
             res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
             // Slow enough to see voice lines start while the reply is still being written.

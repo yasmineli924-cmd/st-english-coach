@@ -44,32 +44,6 @@ function mostlyEnglish(text) {
 
 // ---------- Message text ----------
 
-const SKIP_TAGS = new Set(['PRE', 'CODE', 'STYLE', 'SCRIPT', 'DETAILS', 'SUMMARY', 'IFRAME', 'TEXTAREA', 'BUTTON', 'SVG', 'IMG', 'VIDEO', 'AUDIO', 'SELECT']);
-const BLOCK_TAGS = new Set(['P', 'DIV', 'LI', 'BLOCKQUOTE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'TR', 'SECTION', 'ARTICLE', 'HR', 'UL', 'OL', 'TABLE']);
-
-/** Text of a rendered message (after the user's regex scripts and markdown), with *emphasis* kept as asterisks. */
-export function domText(root) {
-    let out = '';
-    const walk = (node) => {
-        for (const ch of node.childNodes) {
-            if (ch.nodeType === 3) { out += ch.nodeValue; continue; }
-            if (ch.nodeType !== 1) continue;
-            const tag = ch.tagName;
-            if (SKIP_TAGS.has(tag) || ch.hidden || ch.style?.display === 'none') continue;
-            if (tag === 'BR') { out += '\n'; continue; }
-            const block = BLOCK_TAGS.has(tag);
-            const em = tag === 'EM' || tag === 'I';
-            if (block) out += '\n';
-            if (em) out += '*';
-            walk(ch);
-            if (em) out += '*';
-            if (block) out += '\n';
-        }
-    };
-    walk(root);
-    return out.replace(/ /g, ' ').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-}
-
 /** Raw message text without reasoning blocks, code and HTML. */
 export function cleanRaw(mes) {
     return String(mes || '')
@@ -85,6 +59,165 @@ export function cleanRaw(mes) {
         .trim();
 }
 
+// ---------- The story part of a raw reply ----------
+
+// Presets wrap their reasoning in tags like <thinking>; it must never reach the phone.
+const THINK = 'think|thinking|thought|thoughts|reasoning|reason|analysis|analyze|cot|plan|planning|reflection|reflect|scratchpad|inner_?monologue|思考|思维链|思维|思路|分析|推理|构思';
+const THINK_BLOCK = new RegExp(`<(${THINK})(?:\\s[^>]*)?>[\\s\\S]*?<\\/\\1\\s*>`, 'gi');
+const THINK_CLOSE = new RegExp(`<\\/(?:${THINK})\\s*>`, 'gi');
+const THINK_TO_END = new RegExp(`<(?:${THINK})(?:\\s[^>]*)?>[\\s\\S]*$`, 'i');
+// Tags presets put the story itself in, most common first.
+const BODY_TAGS = ['content', '正文', 'maintext', 'main_text', 'main', 'story', 'narrative', 'roleplay', 'reply', 'response', 'output', 'body'];
+// Ordinary HTML that may style the story; everything else in angle brackets is a preset's own block.
+const HTML_TAGS = 'a|abbr|b|bdi|bdo|big|blockquote|br|center|cite|code|del|dfn|div|em|font|h[1-6]|hr|i|img|ins|kbd|li|mark|ol|p|pre|q|rp|rt|ruby|s|samp|small|span|strike|strong|sub|sup|table|tbody|td|th|thead|tr|tt|u|ul|var|wbr';
+const TAG_NAME = `(?!(?:${HTML_TAGS})(?![\\w\\u4e00-\\u9fff:.-]))[A-Za-z_\\u4e00-\\u9fff][\\w\\u4e00-\\u9fff:.-]*`;
+const CUSTOM_BLOCK = new RegExp(`<(${TAG_NAME})(?:\\s[^>]*)?>([\\s\\S]*?)<\\/\\1\\s*>`, 'gi');
+const CUSTOM_SINGLE = new RegExp(`<${TAG_NAME}(?:\\s[^>]*)?\\/>`, 'gi');
+const CUSTOM_OPEN = new RegExp(`<(${TAG_NAME})(?:\\s[^>]*)?>`, 'gi');
+
+function lastMatch(text, re) {
+    let found = null;
+    for (const m of text.matchAll(re)) found = m;
+    return found;
+}
+
+/** The story inside <content> (or a similar tag), or null when the reply has no such tag. */
+function bodyBlock(text) {
+    for (const name of BODY_TAGS) {
+        const open = new RegExp(`<${name}(?:\\s[^>]*)?>`, 'gi');
+        const close = new RegExp(`<\\/${name}\\s*>`, 'i');
+        const parts = [];
+        let from = 0;
+        let m;
+        while ((m = open.exec(text)) && m.index >= from) {
+            const rest = text.slice(m.index + m[0].length);
+            const end = rest.search(close);
+            parts.push(end >= 0 ? rest.slice(0, end) : rest);
+            if (end < 0) break;
+            from = m.index + m[0].length + end;
+            open.lastIndex = from;
+        }
+        if (parts.length) return parts.join('\n');
+    }
+    return null;
+}
+
+/** Removes a preset's own blocks (status bars, summaries, variables) and keeps their text in `removed`. */
+function stripBlocks(text, streaming, removed) {
+    let prev;
+    do {
+        prev = text;
+        text = text.replace(CUSTOM_BLOCK, (_all, _name, inner) => {
+            removed.push(inner);
+            return '\n';
+        });
+    } while (text !== prev);
+    text = text.replace(CUSTOM_SINGLE, '\n');
+    if (streaming) {
+        // A block that is still being written, and a tag that is only half there.
+        const open = lastMatch(text, CUSTOM_OPEN);
+        if (open) text = text.slice(0, open.index);
+        text = text.replace(/<[^>\n]*$/, '');
+    }
+    return text;
+}
+
+/**
+ * The part of a raw reply that the phone shows: without reasoning, and when the preset wraps the
+ * story in <content> (or a similar tag), only what is inside it. Works the same for every preset,
+ * because it reads the message as the model wrote it, not the page after the preset's regex scripts.
+ */
+function withoutReasoning(raw) {
+    let text = String(raw || '').replace(/\r/g, '').replace(/<!--[\s\S]*?(?:-->|$)/g, '');
+    text = text.replace(THINK_BLOCK, '\n');
+    // Some models start inside their reasoning, so only the closing tag is there.
+    const orphan = lastMatch(text, THINK_CLOSE);
+    if (orphan) text = text.slice(orphan.index + orphan[0].length);
+    return text;
+}
+
+/** True when the reply's <content> block (or similar) is already closed, so the story text is final. */
+export function bodyFinished(raw) {
+    const text = withoutReasoning(raw);
+    for (const name of BODY_TAGS) {
+        const open = lastMatch(text, new RegExp(`<${name}(?:\\s[^>]*)?>`, 'gi'));
+        if (open) return new RegExp(`<\\/${name}\\s*>`, 'i').test(text.slice(open.index));
+    }
+    return false;
+}
+
+export function extractBody(raw, { streaming = false } = {}) {
+    let text = withoutReasoning(raw);
+    const body = bodyBlock(text);
+    text = body ?? text.replace(THINK_TO_END, '');
+    const removed = [];
+    let out = stripBlocks(text, streaming, removed);
+    if (!streaming && removed.length && !/[\p{L}\p{N}]/u.test(cleanRaw(out))) {
+        // Everything sat inside some unknown tag: take the biggest one.
+        out = stripBlocks(removed.sort((a, b) => b.length - a.length)[0], false, []);
+    }
+    return cleanRaw(out);
+}
+
+// ---------- Who says a quoted line ----------
+
+const ZH_SAY = /说|讲|问|答|喊|嚷|吼|叫道|笑道|叹道|骂道|怒道|开口|嘟囔|嘀咕|低语|回应|插嘴|道(?=\s*[：:，,]|\s*$)/;
+const EN_SAY = /\b(?:said|says|say|told|tells|spoke|speaks|began|begins|cried|cries|replied|replies|(?:ask|whisper|shout|call|add|mutter|murmur|answer|laugh|yell|growl|sigh|continue|interrupt|exclaim|chuckle|grumble|hiss|tease|greet|joke|insist|explain|bark|purr|respond|scream|sneer|scoff|drawl|groan|warn|admit|declare|retort|gasp|offer|announce|snap)(?:s|es|ed|d|ped)?)\b/i;
+const THIRD_PERSON = /她|他|它|\b(?:she|he|they|her|his|him)\b/i;
+const SECOND_PERSON = /你|\byou\b/i;
+const FILLER = /^(?:然后|接着|随后|于是|这时|此时|同时|最后|说完|片刻后|过了一会儿?|and|then|finally)[，,\s]*/i;
+
+function mentions(text, names) {
+    return names.some((n) => (/^[\x20-\x7e]+$/.test(n)
+        ? new RegExp(`\\b${escapeRegex(n)}\\b`, 'i').test(text)
+        : text.includes(n)));
+}
+
+function firstSay(text) {
+    const hits = [text.match(ZH_SAY), text.match(EN_SAY)].filter(Boolean);
+    return hits.sort((a, b) => a.index - b.index)[0] || null;
+}
+
+/**
+ * Decides who says the quote at text[start, end): 'char', 'npc' or 'user'.
+ * Someone else only counts when a speech verb names a speaker who is not the character;
+ * a line with no clear speaker is the character's.
+ * While streaming it returns 'wait' when the words right after the quote are not written yet.
+ */
+function speakerOf(text, start, end, names, streaming = false) {
+    const before = text.slice(Math.max(0, start - 240), start);
+    const cut = lastMatch(before, /[\n。！？!?"”」』…]|\.(?=\s)/g);
+    const pre = before.slice(cut ? cut.index + 1 : 0).trim();
+    const after = text.slice(end, end + 240);
+    const stop = after.search(/[\n。！？!?"“「『…]|\.(?=\s|$)/);
+    const post = (stop >= 0 ? after.slice(0, stop) : after).replace(/^[\s,，、—–-]+/, '').trim();
+
+    let clause = '';
+    if (pre && (/[:：,，]\s*$/.test(pre) || firstSay(pre))) clause = pre;
+    else if (streaming && stop < 0) return 'wait';
+    else if (post && firstSay(post)) clause = post;
+    else if (!pre && post) clause = post;
+    if (!clause) return 'char';
+
+    const verb = firstSay(clause);
+    let subject = verb ? clause.slice(0, verb.index) : clause;
+    // "said the bartender"
+    if (verb && !/\p{L}/u.test(subject)) subject = clause.slice(verb.index + verb[0].length);
+    subject = subject.replace(FILLER, '');
+    if (!/\p{L}/u.test(subject)) return 'char';
+    if (mentions(subject, names.char) || THIRD_PERSON.test(subject)) return 'char';
+    if (mentions(subject, names.user) || SECOND_PERSON.test(subject)) return 'user';
+    return verb ? 'npc' : 'char';
+}
+
+/** Name parts to look for in the narration, e.g. "Lilith Blackwood (莉莉丝)" -> the full name and each part. */
+export function nameParts(name) {
+    const full = String(name || '').trim();
+    if (!full) return [];
+    const parts = full.split(/[\s·・,，/|()（）[\]【】]+/).filter((p) => p.length >= 2);
+    return [...new Set([full, ...parts])];
+}
+
 const QUOTE_RE = /"([^"\n]{1,3000})"|“([^”]{1,3000})”|「([^」]{1,3000})」|『([^』]{1,3000})』/g;
 
 function isSpeechTag(text) {
@@ -94,13 +227,18 @@ function isSpeechTag(text) {
 
 /**
  * Splits one character reply into phone messages, in order:
- * every English line in quotes becomes a voice message; the text around it becomes narration.
- * Quotes that are mostly Chinese stay inside the narration.
+ * every quoted line the character says becomes a voice message; everything else is narration,
+ * including what other people (NPCs) say. A line the character says in Chinese becomes a voice
+ * message with `zh` set and no English `text` yet: the chat screen has it turned into English.
+ * `names`: { char: [...], user: [...] } to tell the character's lines from other people's.
+ * `strict`: the rules ask for the character's lines in double quotes, so 「」 lines are narration
+ * (unless the reply has no double-quoted lines at all).
  * `streaming`: the text is still being written, so only finished parts are returned
  * (closed quotes and the narration before them, or complete lines when there are no quotes).
  */
-export function splitMessage(source, { streaming = false } = {}) {
+export function splitMessage(source, { streaming = false, names = null, strict = false } = {}) {
     let text = String(source || '').replace(/\r/g, '');
+    const who = { char: names?.char || [], user: names?.user || [] };
     const out = [];
     const pushNarr = (s) => {
         let clean = s.replace(/\*+/g, '').replace(/[ \t]+/g, ' ').replace(/ *\n */g, '\n').replace(/\n{2,}/g, '\n').trim();
@@ -116,24 +254,34 @@ export function splitMessage(source, { streaming = false } = {}) {
         else out.push({ t: 'narr', text: clean });
     };
     const pushVoice = (inner) => {
-        const raw = inner.replace(/\*+/g, '');
-        out.push({ t: 'voice', text: stripCjk(raw).replace(/\s+/g, ' ').trim(), gloss: cjkGloss(raw) });
+        const raw = inner.replace(/\*+/g, '').replace(/\s+/g, ' ').trim();
+        if (mostlyEnglish(raw)) {
+            const en = stripCjk(raw);
+            out.push({ t: 'voice', text: en, src: en, gloss: cjkGloss(raw) });
+        } else {
+            out.push({ t: 'voice', text: '', src: raw, zh: raw, gloss: raw });
+        }
     };
 
+    const quotes = [...text.matchAll(QUOTE_RE)].filter((m) => /\p{L}/u.test(m[1] ?? m[2] ?? m[3] ?? m[4]));
+    const hasDouble = quotes.some((m) => m[1] !== undefined || m[2] !== undefined);
     let last = 0;
-    let found = false;
-    let m;
-    QUOTE_RE.lastIndex = 0;
-    while ((m = QUOTE_RE.exec(text))) {
+    let settled = 0; // end of the text that is final while streaming
+    for (const m of quotes) {
         const inner = m[1] ?? m[2] ?? m[3] ?? m[4];
-        if (!mostlyEnglish(inner)) continue;
+        const corner = m[3] !== undefined || m[4] !== undefined;
+        const end = m.index + m[0].length;
+        if (corner && strict && hasDouble) { settled = end; continue; }
+        const speaker = speakerOf(text, m.index, end, who, streaming);
+        if (speaker === 'wait') { settled = m.index; break; }
+        settled = end;
+        if (speaker !== 'char') continue;
         pushNarr(text.slice(last, m.index));
         pushVoice(inner);
-        last = QUOTE_RE.lastIndex;
-        found = true;
+        last = end;
     }
-    if (found) {
-        if (!streaming) pushNarr(text.slice(last));
+    if (quotes.length) {
+        pushNarr(text.slice(last, streaming ? Math.max(last, settled) : undefined));
     } else {
         if (streaming) {
             // A quote may still be open, or the last line unfinished: wait for more text.
@@ -154,7 +302,7 @@ export function splitMessage(source, { streaming = false } = {}) {
         }
     }
     return out.filter((s, i) => s.t === 'voice'
-        ? !!s.text
+        ? !!(s.text || s.zh)
         : !(out[i - 1]?.t === 'voice' && out[i + 1]?.t === 'voice' && isSpeechTag(s.text)));
 }
 

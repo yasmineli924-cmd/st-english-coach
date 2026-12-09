@@ -8,8 +8,8 @@ import {
     WAVE, close, go, header, ic, isOpen, openMenu, onLongPress, registerScreen, setFabBadge, toast, wordsHtml,
 } from './phone.js';
 import {
-    cleanRaw, domText, errorText, escapeHtml, estSeconds, hash, hasCjk, hasLatin, normWord, parseTime, persistChat,
-    setGenerating, splitMessage, timeLabel, uid,
+    bodyFinished, cleanRaw, errorText, escapeHtml, estSeconds, extractBody, hash, hasCjk, hasLatin, nameParts, normWord, parseTime,
+    persistChat, setGenerating, splitMessage, timeLabel, uid,
 } from './util.js';
 
 const ctx = () => SillyTavern.getContext();
@@ -21,7 +21,7 @@ let input = null;
 let busy = false;
 let pendingVoice = false;
 
-const segs = new Map(); // key -> { key, mesId, idx, t, text, gloss }
+const segs = new Map(); // key -> { key, mesId, idx, t, text, src, zh, gloss }
 const unplayed = new Set();
 const showText = new Set();
 const showZh = new Set();
@@ -36,17 +36,88 @@ let current = null;
 
 // ---------- Message text ----------
 
+// The reply as the model wrote it (not the page, which every preset's regex scripts change):
+// only the story inside <content> when there is one, and never the reasoning.
 function messageText(mesId) {
-    const node = document.querySelector(`#chat .mes[mesid="${mesId}"] .mes_text`);
-    if (node) return domText(node);
-    return cleanRaw(ctx().chat[mesId]?.mes);
+    return extractBody(ctx().chat[mesId]?.mes);
 }
 
+/** Who is who in a reply, to tell the character's lines from what other people say. */
+function splitOpts(msg) {
+    const c = ctx();
+    return {
+        names: { char: [...nameParts(msg?.name), ...nameParts(c.name2)], user: nameParts(c.name1) },
+        strict: !!(settings().enabled && settings().forceRules),
+    };
+}
+
+function splitOf(mesId, source = null, streaming = false) {
+    return splitMessage(source ?? messageText(mesId), { ...splitOpts(ctx().chat[mesId]), streaming });
+}
+
+/** English lines the character said in a message (Chinese lines once they have been turned into English). */
 function voicesOf(mesId) {
     const msg = ctx().chat[mesId];
     const key = `${mesId}:${hash(String(msg?.mes || ''))}`;
-    if (!voiceCache.has(key)) voiceCache.set(key, splitMessage(messageText(mesId)).filter((s) => s.t === 'voice').map((s) => s.text));
-    return voiceCache.get(key);
+    if (!voiceCache.has(key)) voiceCache.set(key, splitOf(mesId).filter((s) => s.t === 'voice'));
+    return voiceCache.get(key).map((s) => s.text || cachedEn(mesId, s.zh)).filter(Boolean);
+}
+
+// ---------- Chinese lines turned into English ----------
+
+const enCache = new Map(); // hash(zh) -> English
+const enJobs = new Map(); // hash(zh) -> Promise<English>
+
+function cachedEn(mesId, zh) {
+    if (!zh) return '';
+    const h = hash(zh);
+    return enCache.get(h) || ctx().chat[mesId]?.extra?.ec_en?.[h] || '';
+}
+
+/** Puts a finished English line into every phone message that waits for it. */
+function applyEn(h, en) {
+    for (const seg of segs.values()) {
+        if (seg.zh && !seg.text && hash(seg.zh) === h) {
+            seg.text = en;
+            refreshSeg(seg.key);
+        }
+    }
+}
+
+/** The English text of a voice line, turning a Chinese line into English first. */
+function toEnglish(seg) {
+    if (seg.text) return Promise.resolve(seg.text);
+    const h = hash(seg.zh || '');
+    const hit = cachedEn(seg.mesId, seg.zh);
+    if (hit) {
+        applyEn(h, hit);
+        return Promise.resolve(hit);
+    }
+    if (enJobs.has(h)) return enJobs.get(h);
+    if (!hasProfile()) return Promise.reject(new Error('角色这句是中文，要转成英文，先在酒馆里连上模型'));
+    const job = ask(PROMPTS.english.system, PROMPTS.english.user(seg.zh, charName()), 400)
+        .then((reply) => {
+            const en = String(reply).split('\n').map((x) => x.trim()).filter(Boolean)[0]?.replace(/^["“「']+|["”」']+$/g, '').trim() || '';
+            if (!hasLatin(en)) throw new Error('没能把这句转成英文');
+            enCache.set(h, en);
+            const msg = ctx().chat[seg.mesId];
+            if (msg) {
+                msg.extra = msg.extra || {};
+                msg.extra.ec_en = msg.extra.ec_en || {};
+                msg.extra.ec_en[h] = en;
+                persistChat();
+            }
+            return en;
+        })
+        .finally(() => enJobs.delete(h));
+    enJobs.set(h, job);
+    job.then((en) => applyEn(h, en), () => refreshAllWaiting(h));
+    refreshAllWaiting(h);
+    return job;
+}
+
+function refreshAllWaiting(h) {
+    for (const seg of segs.values()) if (seg.zh && !seg.text && hash(seg.zh) === h) refreshSeg(seg.key);
 }
 
 function avatarHtml(mesId, msg) {
@@ -109,6 +180,7 @@ async function toggleZh(key) {
 // ---------- Favourites ----------
 
 function favOf(seg) {
+    if (!seg.text) return null;
     const chatId = ctx().getCurrentChatId?.();
     return data().favs.find((f) => f.chatId === chatId && f.text === seg.text);
 }
@@ -116,6 +188,7 @@ function favOf(seg) {
 function toggleFav(key) {
     const seg = segs.get(key);
     if (!seg) return;
+    if (!seg.text) { toast('这句还没转成英文，先点一下播放'); return; }
     const d = data();
     const f = favOf(seg);
     if (f) {
@@ -136,20 +209,27 @@ function toggleFav(key) {
 const textOn = (key) => (settings().listenFirst ? showText.has(key) : !showText.has(key));
 
 function voiceRow(seg, ava) {
-    const secs = durations.get(hash(seg.text)) || estSeconds(seg.text);
+    const secs = (seg.text && durations.get(hash(seg.text))) || (seg.text ? estSeconds(seg.text) : Math.max(1, Math.round((seg.zh || '').length / 4)));
     const width = Math.min(210, 74 + secs * 9);
     const playing = tts.isPlaying(seg.key);
+    const converting = !seg.text && enJobs.has(hash(seg.zh || ''));
     const zhOn = showZh.has(seg.key);
     const zh = cachedZh(seg);
+    let trans = '';
+    if (textOn(seg.key)) {
+        trans = seg.text
+            ? `<div class="ec-trans" data-block data-sentence="${escapeHtml(seg.text)}">${wordsHtml(seg.text)}</div>`
+            : `<div class="ec-trans ec-muted">${converting ? '正在转成英文…' : '这句是中文，点播放会先转成英文'}</div>`;
+    }
     return `<div class="ec-row" data-seg="${seg.key}">
         <div class="ec-ava">${ava}</div>
         <div class="ec-col">
             <div class="ec-vline">
-                <div class="ec-bub ec-voice${playing ? ' ec-playing' : ''}" data-lp data-play="${seg.key}" style="width:${width}px">${WAVE}<span class="ec-dur">${secs}″</span></div>
+                <div class="ec-bub ec-voice${playing ? ' ec-playing' : ''}${converting ? ' ec-loading' : ''}" data-lp data-play="${seg.key}" style="width:${width}px">${WAVE}<span class="ec-dur">${secs}″</span></div>
                 ${unplayed.has(seg.key) ? '<i class="ec-dot"></i>' : ''}
                 ${favOf(seg) ? `<span class="ec-favmark">${ic('star')}</span>` : ''}
             </div>
-            ${textOn(seg.key) ? `<div class="ec-trans" data-block data-sentence="${escapeHtml(seg.text)}">${wordsHtml(seg.text)}</div>` : ''}
+            ${trans}
             ${zhOn ? `<div class="ec-zh">${translating.has(seg.key) ? '正在翻成中文…' : escapeHtml(zh)}</div>` : ''}
         </div>
     </div>`;
@@ -208,11 +288,12 @@ function renderGroup(mesId, { live = false, known = null, streaming = false, sou
     }
     const ava = avatarHtml(mesId, msg);
     const fresh = [];
-    const html = splitMessage(source ?? messageText(mesId), { streaming }).map((p, idx) => {
-        const key = `${mesId}:${idx}:${hash(p.text)}`;
+    const html = splitOf(mesId, source, streaming).map((p, idx) => {
+        const key = `${mesId}:${idx}:${hash(p.src || p.text)}`;
         const seg = { ...p, key, mesId, idx };
+        if (seg.zh && !seg.text) seg.text = cachedEn(mesId, seg.zh);
         segs.set(key, seg);
-        const textKey = `${mesId}:${hash(p.text)}`;
+        const textKey = `${mesId}:${hash(p.src || p.text)}`;
         if (live && p.t === 'voice' && !(known && known.has(key)) && !liveSeen.has(textKey)) {
             liveSeen.add(textKey);
             unplayed.add(key);
@@ -220,6 +301,11 @@ function renderGroup(mesId, { live = false, known = null, streaming = false, sou
         }
         return p.t === 'voice' ? voiceRow(seg, ava) : narrHtml(seg);
     }).join('');
+    // A new line the character said in Chinese: start turning it into English right away.
+    for (const key of fresh) {
+        const seg = segs.get(key);
+        if (!seg.text && hasProfile()) setTimeout(() => toEnglish(seg).catch(() => { }), 0);
+    }
     g.innerHTML = html;
     g.fresh = fresh;
     return g;
@@ -372,13 +458,21 @@ function playSeg(key, { rate = 1, fromQueue = false } = {}) {
         updateBadges();
     }
     addStat('heard');
-    tts.speak(seg.text, { rate, owner: key }).catch((error) => {
-        queue = [];
-        current = null;
-        toast(errorText(error));
-    });
+    // A Chinese line is turned into English first, then spoken.
+    toEnglish(seg)
+        .then((text) => (current === key ? tts.speak(text, { rate, owner: key }) : null))
+        .catch((error) => {
+            toast(errorText(error));
+            if (current !== key) return;
+            current = null;
+            playNext();
+        });
     const next = queue[0] && segs.get(queue[0]);
-    if (next) tts.prefetch(next.text);
+    if (next) prefetchSeg(next);
+}
+
+function prefetchSeg(seg) {
+    toEnglish(seg).then((text) => tts.prefetch(text)).catch(() => { });
 }
 
 function playNext() {
@@ -390,7 +484,7 @@ function queueVoices(keys) {
     const add = keys.filter((k) => segs.has(k) && k !== current && !queue.includes(k));
     queue.push(...add);
     // Start making every new clip now, so the next one is ready when the current one ends.
-    add.forEach((k) => tts.prefetch(segs.get(k).text));
+    add.forEach((k) => prefetchSeg(segs.get(k)));
     if (!current) playNext();
 }
 
@@ -408,7 +502,7 @@ tts.onPlayerState((st) => {
         b.classList.toggle('ec-playing', st.owner === k);
         b.classList.toggle('ec-loading', st.loading === k);
     });
-    if (st.owner && st.duration && segs.has(st.owner)) {
+    if (st.owner && st.duration && segs.get(st.owner)?.text) {
         const seg = segs.get(st.owner);
         const secs = Math.max(1, Math.round(st.duration));
         if (durations.get(hash(seg.text)) !== secs) {
@@ -558,9 +652,10 @@ function streamTick() {
     if (!msg || msg.is_user || msg.is_system) return;
     const old = groupEl(mesId);
     const known = new Set(old ? [...old.querySelectorAll('[data-seg]')].map((x) => x.dataset.seg) : []);
-    // Drop an unfinished reasoning block too, so nothing inside it is read out.
-    const source = cleanRaw(streamText).replace(/<(think|thinking|reasoning)\b[^>]*>[\s\S]*$/i, '');
-    const g = renderGroup(mesId, { live: true, known, streaming: true, source });
+    // Only the story (inside <content> when the preset uses it); unfinished reasoning or status blocks are left out.
+    const final = bodyFinished(streamText);
+    const source = extractBody(streamText, { streaming: !final });
+    const g = renderGroup(mesId, { live: true, known, streaming: !final, source });
     if (!g || !g.children.length) return;
     const same = old && [...g.children].map((x) => x.dataset.seg).join('|') === [...old.children].map((x) => x.dataset.seg).join('|');
     if (same) return;
@@ -847,7 +942,15 @@ export function initChat() {
         if (!seg) return;
         if (seg.t === 'voice') {
             openMenu(target, [
-                { icon: 'align-left', label: textOn(key) ? '收起英文' : '转英文', run: () => { if (showText.has(key)) showText.delete(key); else showText.add(key); refreshSeg(key); } },
+                {
+                    icon: 'align-left',
+                    label: textOn(key) ? '收起英文' : '转英文',
+                    run: () => {
+                        if (showText.has(key)) showText.delete(key); else showText.add(key);
+                        refreshSeg(key);
+                        if (textOn(key) && !seg.text) toEnglish(seg).catch((error) => toast(errorText(error)));
+                    },
+                },
                 { icon: 'language', label: showZh.has(key) ? '收起中文' : '转中文', run: () => toggleZh(key) },
                 { icon: 'gauge-simple', label: `慢放 ${settings().slowRate}x`, run: () => playSeg(key, { rate: Number(settings().slowRate) || 0.75 }) },
                 { icon: 'star', label: favOf(seg) ? '取消收藏' : '收藏', run: () => toggleFav(key) },
